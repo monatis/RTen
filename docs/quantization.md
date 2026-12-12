@@ -57,11 +57,13 @@ _static_ quantization. When using static quantization, example inputs must
 be provided as calibration data. Dynamic quantization is simpler to use and
 more accurate, but adds some overhead during inference.
 
-Due to a quirk of older x86 CPUs (those without the "VNNI" or "DL Boost"
-feature), it may be necessary due to restrict the range of quantized 8-bit
-integers so that only 7 bits are actually used, in order to avoid saturation
-during computation. Quantizing to 7-bit weights is referred to as "range
-reduced" quantization in some contexts.
+Older x86 CPUs (those without the "VNNI" or "DL Boost" feature) compute int8
+dot products with an instruction that can saturate. RTen gives exact results
+with full-range 8-bit weights on these CPUs, but restricting quantized weights
+to 7 bits lets it use a faster path for all of them (see [Saturation hazard on
+x86_64 CPUs](#saturation-hazard-on-x86_64-cpus)), and other runtimes may
+require it. Quantizing to 7-bit weights is referred to as "range reduced"
+quantization in some contexts.
 
 ## How quantization affects performance
 
@@ -184,11 +186,16 @@ support the "Q" operators (`QLinearMatMul`, `QLinearConv`). Support for
 
 ### Saturation hazard on x86_64 CPUs
 
-On x64 systems which do not support VNNI / DL Boost, int8 matrix multiplication
-uses a CPU instruction (`VPMADDUBSW`) which can encounter saturation when adding
-pairs of int16 values. The workaround for this issue in ONNX is to ensure that
-quantized weights are actually 7-bit integers ([-64, 63] for i8, [-128, 127] for
-u8) by enabling the "range reduction" setting in the quantization tool. The
+On x64 systems which do not support VNNI / DL Boost, the fastest int8 dot
+product instruction (`VPMADDUBSW`) adds pairs of products into int16 values with
+saturation. With unsigned 8-bit activations, a pair of weights can saturate if
+its positive weights sum to more than 128, or its negative weights to less than
+-128. RTen checks this when it packs the weights: blocks of weights without such
+pairs use `VPMADDUBSW`, and the others use a slower but exact sequence, so
+results are exact for all weights. Range-reduced weights, which are actually
+7-bit integers ([-64, 63] for i8, [-128, 127] for u8), never saturate, so all of
+their blocks use the faster path. The workaround for this issue in ONNX is to
+enable the "range reduction" setting in the quantization tool. The
 [ort-quantize.py][ort-quantize] script in this repository will do this
 automatically.
 

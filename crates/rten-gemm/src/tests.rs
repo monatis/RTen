@@ -486,6 +486,236 @@ fn test_gemm_u8i8_i32_zero_point() {
     })
 }
 
+/// Run a `u8 x i8 -> i32` matmul with an unpacked and a prepacked B input and
+/// check both against the reference implementation.
+///
+/// Unlike [`run_compare_matmul`] this returns the kernel name with the error,
+/// so failures of one kernel are easy to tell apart from another's.
+fn compare_int8_matmul(
+    gemm: &GemmExecutor<u8, i8, i32>,
+    a: Matrix<u8>,
+    b: Matrix<i8>,
+    a_zero: Option<&[u8]>,
+    b_zero: Option<&[i8]>,
+) -> Result<(), String> {
+    let opts = GemmOpts {
+        a_quant: a_zero.map(|zero_point| QuantParams { zero_point }),
+        b_quant: b_zero.map(|zero_point| QuantParams { zero_point }),
+        ..Default::default()
+    };
+    let expected = reference_matmul(a, b, Some(opts.clone()));
+    let shape = format!("{}x{}x{}", a.rows(), b.cols(), a.cols());
+
+    let unpacked = run_matmul(a, b, Some(opts.clone()), Some(gemm)).unwrap();
+    expect_equal(&unpacked, &expected)
+        .map_err(|err| format!("{} {} unpacked B: {}", gemm.kernel_name(), shape, err))?;
+
+    let packed_b = match opts.b_quant {
+        Some(quant) => gemm.prepack_b_quantized(b, quant).unwrap(),
+        None => gemm.prepack_b(b),
+    };
+    let mut packed = NdTensor::<i32, 2>::zeros([a.rows(), b.cols()]);
+    gemm.gemm(
+        packed.data_mut().unwrap(),
+        GemmInputA::Unpacked(a),
+        GemmInputB::Packed(&packed_b),
+        GemmOptions {
+            a_quant: opts.a_quant,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    expect_equal(&packed, &expected)
+        .map_err(|err| format!("{} {} prepacked B: {}", gemm.kernel_name(), shape, err))?;
+
+    Ok(())
+}
+
+/// Full-range `u8 x i8` inputs must give exact results on every kernel.
+///
+/// The x64 kernels without VNNI add pairs of `u8 x i8` products in 16 bits
+/// (`vpmaddubsw`). Unless that sum is widened before it can saturate, results
+/// are wrong for weights outside the 7-bit range, which is what quantizers
+/// produce by default (eg. ONNX Runtime without `reduce_range`).
+#[test]
+fn test_gemm_u8i8_i32_full_range() -> Result<(), Box<dyn Error>> {
+    for gemm in all_gemms::<u8, i8, i32>() {
+        let mut lhs_rng = XorShiftRng::new(1234);
+        let mut rhs_rng = XorShiftRng::new(5678);
+        test_gemm_various_input_sizes(
+            Some(&gemm),
+            Some(&mut || lhs_rng.next()),
+            Some(&mut || rhs_rng.next()),
+        )
+        .map_err(|err| format!("kernel {}: {}", gemm.kernel_name(), err))?;
+    }
+    Ok(())
+}
+
+/// Matrix and vector products whose `u8 x i8` product pairs overflow 16 bits.
+///
+/// Each pair of adjacent B rows `(2i, 2i + 1)` in a column holds one of the
+/// pairs below, and A is close to 255, so `a0 * b0 + a1 * b1` is outside the
+/// `i16` range for every pair but the mixed-sign ones, which are included as a
+/// control.
+#[test]
+fn test_gemm_u8i8_i32_saturating_pairs() {
+    #[derive(Clone, Copy, Debug)]
+    struct Case {
+        m: usize,
+        n: usize,
+        k: usize,
+        zero_points: bool,
+    }
+
+    const PAIRS: [(i8, i8); 10] = [
+        (127, 127),
+        (-128, -128),
+        (-127, -127),
+        (100, 100),
+        (-100, -100),
+        (127, 2),
+        (-128, -1),
+        (64, 65),
+        (127, -128),
+        (-128, 127),
+    ];
+
+    let cases = [
+        // Vector-matrix products. K covers multiples of the K tile (4) and
+        // the SIMD width, and a remainder.
+        Case {
+            m: 1,
+            n: 16,
+            k: 8,
+            zero_points: false,
+        },
+        Case {
+            m: 1,
+            n: 37,
+            k: 70,
+            zero_points: true,
+        },
+        // One full tile of the AVX2 (6x16) and AVX-512 (8x32) kernels.
+        Case {
+            m: 6,
+            n: 16,
+            k: 8,
+            zero_points: false,
+        },
+        Case {
+            m: 8,
+            n: 32,
+            k: 8,
+            zero_points: false,
+        },
+        // Partial tiles and K not a multiple of 4.
+        Case {
+            m: 7,
+            n: 33,
+            k: 13,
+            zero_points: true,
+        },
+        // Several tiles in each dimension, depth near the encoder's.
+        Case {
+            m: 64,
+            n: 80,
+            k: 256,
+            zero_points: true,
+        },
+    ];
+
+    cases.test_each(
+        |&Case {
+             m,
+             n,
+             k,
+             zero_points,
+         }| {
+            let a = NdTensor::<u8, 2>::from_fn([m, k], |[r, c]| match (r + c) % 7 {
+                0 => 254,
+                1 => 250,
+                _ => 255,
+            });
+            let b = NdTensor::<i8, 2>::from_fn([k, n], |[r, c]| {
+                let (b0, b1) = PAIRS[(r / 2 + c) % PAIRS.len()];
+                if r % 2 == 0 { b0 } else { b1 }
+            });
+            let a_zero: Vec<u8> = (0..m).map(|r| [128, 0, 255][r % 3]).collect();
+            let b_zero: Vec<i8> = (0..n).map(|c| [0, -3, 5, -128][c % 4]).collect();
+
+            for gemm in all_gemms::<u8, i8, i32>() {
+                let (a_zero, b_zero) = if zero_points {
+                    (Some(a_zero.as_slice()), Some(b_zero.as_slice()))
+                } else {
+                    (None, None)
+                };
+                if let Err(err) = compare_int8_matmul(&gemm, a.view(), b.view(), a_zero, b_zero) {
+                    panic!("{}", err);
+                }
+
+                if m == 1 {
+                    // Vector-matrix product with a transposed (column-major) B.
+                    let mut b_t = NdTensor::<i8, 2>::zeros([n, k]);
+                    for r in 0..k {
+                        for c in 0..n {
+                            b_t[[c, r]] = b[[r, c]];
+                        }
+                    }
+                    let b_t = b_t.transposed();
+                    assert_eq!(b_t.stride(0), 1);
+                    if let Err(err) = compare_int8_matmul(&gemm, a.view(), b_t, a_zero, b_zero) {
+                        panic!("transposed B: {}", err);
+                    }
+                }
+            }
+        },
+    )
+}
+
+/// A GEMM whose B has panels that are safe for 16-bit pair sums and panels
+/// that are not, in the same depth block and in different depth blocks.
+///
+/// x64 kernels without VNNI use a faster dot product for safe panels, so this
+/// checks that each panel's flag is used for that panel only.
+#[test]
+fn test_gemm_u8i8_i32_mixed_safe_panels() {
+    let (m, k, n) = (13, 1100, 80);
+    let mut rng = XorShiftRng::new(1234);
+
+    // 7-bit weights, which are safe...
+    let mut b = NdTensor::<i8, 2>::from_simple_fn([k, n], || (rng.next_u64() % 128) as i8 - 64);
+    // ...except for pairs in columns 16-31 in the first depth block (1024
+    // rows for int8), and one pair in column 70 in the second.
+    let unsafe_rows = [10, 512, 1022, 1030];
+    for &row in &unsafe_rows[..3] {
+        for col in 16..32 {
+            b[[row, col]] = 127;
+            b[[row + 1, col]] = 127;
+        }
+    }
+    b[[1030, 70]] = -128;
+    b[[1031, 70]] = -128;
+
+    // Full-range activations, at 255 where the unsafe pairs are.
+    let mut a = NdTensor::<u8, 2>::rand([m, k], &mut rng);
+    for &row in &unsafe_rows {
+        for r in 0..m {
+            a[[r, row]] = 255;
+            a[[r, row + 1]] = 255;
+        }
+    }
+
+    let a_zero: Vec<u8> = (0..m).map(|r| (r * 20) as u8).collect();
+    for gemm in all_gemms::<u8, i8, i32>() {
+        for a_zero in [None, Some(a_zero.as_slice())] {
+            if let Err(err) = compare_int8_matmul(&gemm, a.view(), b.view(), a_zero, None) {
+                panic!("{}", err);
+            }
+        }
+    }
+}
+
 #[test]
 fn test_gemm_u8i8_i32_invalid_zero_point() {
     let mut rng = XorShiftRng::new(1234);
@@ -1584,6 +1814,193 @@ fn bench_gemm_mix() {
 
     println!("u8 x i8 -> i32");
     run_gemm_bench::<u8, i8, i32>(&cases, Format::Pretty);
+}
+
+/// Benchmark the GEMMs listed in a CSV file, eg. the matrix multiplications of
+/// one model run, to compare kernels or builds.
+///
+/// Environment variables:
+///
+/// - `RTEN_BENCH_SHAPES`: file with lines `m,k,n,count`. Lines starting with
+///   `#` or `m` are skipped.
+/// - `RTEN_BENCH_KERNEL`: kernel name (eg. `x86_64-f32-fma`,
+///   `x86_64-u8i8i32-avx2`, `generic-u8i8i32`).
+/// - `RTEN_BENCH_REPS` (default 5) and `RTEN_BENCH_WARMUP` (default 2).
+/// - `RTEN_BENCH_WEIGHT_BITS`: 8 (default) for full-range int8 weights, 7
+///   for weights in `[-64, 63]`.
+///
+/// B is prepacked, as model weights are. Int8 inputs use the full `u8` and
+/// `i8` ranges and a per-row LHS zero point of 128. Each repetition runs every
+/// shape `count` times and prints the total time; the median time per shape
+/// is printed at the end.
+///
+/// Run with `cargo test --release -p rten-gemm bench_gemm_shapes -- --ignored
+/// --nocapture`. Set `RAYON_NUM_THREADS=1` for single-threaded timings.
+#[test]
+#[ignore]
+fn bench_gemm_shapes() {
+    let shapes_path = std::env::var("RTEN_BENCH_SHAPES").expect("RTEN_BENCH_SHAPES not set");
+    let kernel = std::env::var("RTEN_BENCH_KERNEL").expect("RTEN_BENCH_KERNEL not set");
+    let env_usize = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
+    let reps = env_usize("RTEN_BENCH_REPS", 5);
+    let warmup = env_usize("RTEN_BENCH_WARMUP", 2);
+    // Int8 weights are full-range (8) or drawn from [-64, 63] (7).
+    let weight_bits = env_usize("RTEN_BENCH_WEIGHT_BITS", 8);
+    assert!(weight_bits == 7 || weight_bits == 8);
+
+    let shapes: Vec<[usize; 4]> = std::fs::read_to_string(&shapes_path)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('m'))
+        .map(|line| {
+            let fields: Vec<usize> = line.split(',').map(|f| f.trim().parse().unwrap()).collect();
+            fields.try_into().expect("expected `m,k,n,count`")
+        })
+        .collect();
+
+    /// Prepared inputs for one shape, and a closure-free way to run it.
+    trait ShapeRun {
+        fn run(&mut self);
+    }
+
+    struct Int8Run {
+        gemm: std::rc::Rc<GemmExecutor<u8, i8, i32>>,
+        a: NdTensor<u8, 2>,
+        a_zero: Vec<u8>,
+        b: super::PackedBMatrix<i8>,
+        out: Vec<i32>,
+    }
+
+    impl ShapeRun for Int8Run {
+        fn run(&mut self) {
+            self.gemm
+                .gemm(
+                    &mut self.out,
+                    GemmInputA::Unpacked(self.a.view()),
+                    GemmInputB::Packed(&self.b),
+                    GemmOptions {
+                        a_quant: Some(QuantParams {
+                            zero_point: &self.a_zero,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    struct F32Run {
+        gemm: std::rc::Rc<GemmExecutor<f32, f32, f32>>,
+        a: NdTensor<f32, 2>,
+        b: super::PackedBMatrix<f32>,
+        out: Vec<f32>,
+    }
+
+    impl ShapeRun for F32Run {
+        fn run(&mut self) {
+            self.gemm
+                .gemm(
+                    &mut self.out,
+                    GemmInputA::Unpacked(self.a.view()),
+                    GemmInputB::Packed(&self.b),
+                    GemmOptions::default(),
+                )
+                .unwrap();
+        }
+    }
+
+    let mut rng = XorShiftRng::new(1234);
+    let mut runs: Vec<Box<dyn ShapeRun>> = Vec::new();
+
+    let int8_gemm = all_gemms::<u8, i8, i32>()
+        .find(|g| g.kernel_name() == kernel)
+        .map(std::rc::Rc::new);
+    let f32_gemm = all_gemms::<f32, f32, f32>()
+        .find(|g| g.kernel_name() == kernel)
+        .map(std::rc::Rc::new);
+
+    for &[m, k, n, _count] in &shapes {
+        if let Some(gemm) = &int8_gemm {
+            let a = NdTensor::<u8, 2>::rand([m, k], &mut rng);
+            let b = if weight_bits == 7 {
+                NdTensor::<i8, 2>::from_simple_fn([k, n], || (rng.next_u64() % 128) as i8 - 64)
+            } else {
+                NdTensor::<i8, 2>::rand([k, n], &mut rng)
+            };
+            let b_zero = vec![0i8; n];
+            let b = gemm
+                .prepack_b_quantized(
+                    b.view(),
+                    QuantParams {
+                        zero_point: &b_zero,
+                    },
+                )
+                .unwrap();
+            runs.push(Box::new(Int8Run {
+                gemm: gemm.clone(),
+                a,
+                a_zero: vec![128; m],
+                b,
+                out: vec![0; m * n],
+            }));
+        } else if let Some(gemm) = &f32_gemm {
+            let a = NdTensor::<f32, 2>::rand([m, k], &mut rng);
+            let b = NdTensor::<f32, 2>::rand([k, n], &mut rng);
+            let b = gemm.prepack_b(b.view());
+            runs.push(Box::new(F32Run {
+                gemm: gemm.clone(),
+                a,
+                b,
+                out: vec![0.; m * n],
+            }));
+        } else {
+            panic!("kernel {} is not available", kernel);
+        }
+    }
+
+    println!(
+        "bench_gemm_shapes kernel {} shapes {} gemms {} reps {} warmup {} threads {}",
+        kernel,
+        shapes.len(),
+        shapes.iter().map(|s| s[3]).sum::<usize>(),
+        reps,
+        warmup,
+        rayon::current_num_threads()
+    );
+
+    let mut shape_times: Vec<Vec<f64>> = vec![Vec::new(); shapes.len()];
+    for rep in 0..warmup + reps {
+        let mut total = 0.;
+        for (i, (run, shape)) in runs.iter_mut().zip(&shapes).enumerate() {
+            let start = Instant::now();
+            for _ in 0..shape[3] {
+                run.run();
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            total += ms;
+            if rep >= warmup {
+                shape_times[i].push(ms);
+            }
+        }
+        if rep >= warmup {
+            println!("rep {} total_ms {:.4}", rep - warmup, total);
+        }
+    }
+
+    for (shape, times) in shapes.iter().zip(&mut shape_times) {
+        times.sort_by(|a, b| a.total_cmp(b));
+        let median = times[times.len() / 2];
+        println!(
+            "shape m {} k {} n {} count {} median_ms {:.4}",
+            shape[0], shape[1], shape[2], shape[3], median
+        );
+    }
 }
 
 #[test]

@@ -40,6 +40,30 @@ pub struct PackedBMeta<const NR: usize> {
 
     /// Zero points for each column.
     pub zero_points: [i32; NR],
+
+    /// Non-zero if no pair of elements `(2i, 2i + 1)` along K, in any column
+    /// of the panel, can overflow an `i16` when multiplied by `u8` values and
+    /// summed. See [`i16_pair_safe`].
+    ///
+    /// Kernels that use an instruction which sums such products in 16 bits
+    /// with saturation (x64 `vpmaddubsw`) can use it for this panel. Zero if
+    /// the panel was not checked.
+    pub i16_pair_safe: i32,
+}
+
+/// Return true if `a0 * b0 + a1 * b1` fits in an `i16` for all `u8` values of
+/// `a0` and `a1`.
+///
+/// The extremes are reached with `a0 = a1 = 255` where `b0` and `b1` have the
+/// same sign, so this holds iff the sum of the positive parts and the sum of
+/// the negative parts of `b0` and `b1` are each at most 128 (`255 * 128 =
+/// 32640`, `255 * 129 = 32895`).
+#[inline]
+pub fn i16_pair_safe(b0: i8, b1: i8) -> bool {
+    let (b0, b1) = (b0 as i32, b1 as i32);
+    let pos = b0.max(0) + b1.max(0);
+    let neg = (-b0).max(0) + (-b1).max(0);
+    pos <= 128 && neg <= 128
 }
 
 // Safety: PackedAMeta meets requirements for AsBytes, FromBytes.
@@ -76,6 +100,10 @@ pub fn packed_b_layout<const NR: usize, const K_TILE: usize>(
 /// kernel a transposed `[NR, K_TILE]` microtile of `B` is then multiplied with
 /// a `[MR, K_TILE]` microtile of `A` using dot product instructions. The column
 /// sums are used to handle subtraction of the zero point.
+///
+/// Each panel's [`PackedBMeta::i16_pair_safe`] flag records whether the
+/// panel's pairs of elements along K are safe for `u8 x i8` products summed
+/// in 16 bits.
 #[allow(unused)]
 pub fn pack_b<const NR: usize, const K_TILE: usize>(
     out: &mut [MaybeUninit<i8>],
@@ -86,6 +114,7 @@ pub fn pack_b<const NR: usize, const K_TILE: usize>(
         out,
         b,
         zero_points,
+        true, /* check_pairs */
         |x| x,
         |out, meta| {
             out.write_slice(meta.as_signed_bytes());
@@ -111,9 +140,14 @@ pub fn pack_b_cast_i8_u8<const NR: usize, const K_TILE: usize>(
     b: Matrix<i8>,
     zero_points: Option<&[i8]>,
 ) {
-    pack_b_impl::<NR, K_TILE, _>(out, b, zero_points, shift_cast_i8_u8, |out, meta| {
-        out.write_slice(meta.as_bytes())
-    })
+    pack_b_impl::<NR, K_TILE, _>(
+        out,
+        b,
+        zero_points,
+        false, /* check_pairs */
+        shift_cast_i8_u8,
+        |out, meta| out.write_slice(meta.as_bytes()),
+    )
 }
 
 /// A type with size and align of 1.
@@ -125,6 +159,7 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
     out: &mut [MaybeUninit<T>],
     b: Matrix<i8>,
     zero_point: Option<&[i8]>,
+    check_pairs: bool,
     cast: impl Fn(i8) -> T,
     write_meta: impl Fn(&mut SliceWriter<T>, PackedBMeta<NR>),
 ) where
@@ -147,6 +182,7 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
 
     for col_panel in 0..full_panels {
         let mut col_sums = [0i32; NR];
+        let mut pairs_safe = check_pairs;
 
         // Write panel elements
         for row_tile in 0..full_tiles {
@@ -154,7 +190,12 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
                 for r in 0..K_TILE {
                     let y = row_tile * K_TILE + r;
                     let x = col_panel * NR + c;
-                    let val = cast(unsafe { *b.get_unchecked([y, x]) });
+                    let src = unsafe { *b.get_unchecked([y, x]) };
+                    if check_pairs && r % 2 == 1 {
+                        let prev = unsafe { *b.get_unchecked([y - 1, x]) };
+                        pairs_safe &= i16_pair_safe(prev, src);
+                    }
+                    let val = cast(src);
                     col_sums[c] += i32::from(val);
                     unsafe { out.write_unchecked(val) };
                 }
@@ -166,11 +207,14 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
                 for r in 0..tail_rows {
                     let y = full_tiles * K_TILE + r;
                     let x = col_panel * NR + c;
-                    unsafe {
-                        let val = cast(*b.get_unchecked([y, x]));
-                        col_sums[c] += i32::from(val);
-                        out.write_unchecked(val);
+                    let src = unsafe { *b.get_unchecked([y, x]) };
+                    if check_pairs && r % 2 == 1 {
+                        let prev = unsafe { *b.get_unchecked([y - 1, x]) };
+                        pairs_safe &= i16_pair_safe(prev, src);
                     }
+                    let val = cast(src);
+                    col_sums[c] += i32::from(val);
+                    unsafe { out.write_unchecked(val) };
                 }
                 // Write padding
                 unsafe { out.write_n_unchecked(K_TILE - tail_rows, T::default()) };
@@ -185,12 +229,14 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
             } else {
                 [i32::from(cast(0)); NR]
             },
+            i16_pair_safe: pairs_safe as i32,
         };
         write_meta(&mut out, meta);
     }
 
     if tail_cols != 0 {
         let mut col_sums = [0i32; NR];
+        let mut pairs_safe = check_pairs;
         let col_panel = full_panels;
 
         // Write panel elements
@@ -199,7 +245,12 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
                 for r in 0..K_TILE {
                     let y = row_tile * K_TILE + r;
                     let x = col_panel * NR + c;
-                    let val = cast(unsafe { *b.get_unchecked([y, x]) });
+                    let src = unsafe { *b.get_unchecked([y, x]) };
+                    if check_pairs && r % 2 == 1 {
+                        let prev = unsafe { *b.get_unchecked([y - 1, x]) };
+                        pairs_safe &= i16_pair_safe(prev, src);
+                    }
+                    let val = cast(src);
                     col_sums[c] += i32::from(val);
                     unsafe { out.write_unchecked(val) };
                 }
@@ -213,11 +264,14 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
                 for r in 0..tail_rows {
                     let y = full_tiles * K_TILE + r;
                     let x = col_panel * NR + c;
-                    unsafe {
-                        let val = cast(*b.get_unchecked([y, x]));
-                        col_sums[c] += i32::from(val);
-                        out.write_unchecked(val);
+                    let src = unsafe { *b.get_unchecked([y, x]) };
+                    if check_pairs && r % 2 == 1 {
+                        let prev = unsafe { *b.get_unchecked([y - 1, x]) };
+                        pairs_safe &= i16_pair_safe(prev, src);
                     }
+                    let val = cast(src);
+                    col_sums[c] += i32::from(val);
+                    unsafe { out.write_unchecked(val) };
                 }
                 // Write padding
                 unsafe { out.write_n_unchecked(K_TILE - tail_rows, T::default()) };
@@ -241,6 +295,7 @@ fn pack_b_impl<const NR: usize, const K_TILE: usize, T: Byte>(
         let meta = PackedBMeta {
             col_sums,
             zero_points: zero_point_array,
+            i16_pair_safe: pairs_safe as i32,
         };
         write_meta(&mut out, meta);
     }
@@ -516,8 +571,8 @@ mod tests {
     use rten_tensor::{Matrix, MatrixLayout, NdTensor};
 
     use super::{
-        PackedAMeta, PackedBMeta, extract_packed_a, extract_packed_b, pack_a, pack_b,
-        pack_b_cast_i8_u8, packed_a_layout, packed_b_layout,
+        PackedAMeta, PackedBMeta, extract_packed_a, extract_packed_b, i16_pair_safe, pack_a,
+        pack_b, pack_b_cast_i8_u8, packed_a_layout, packed_b_layout,
     };
 
     // K tile size used by kernels that compute dot product of 4x i8 -> i32.
@@ -630,6 +685,14 @@ mod tests {
                     }
                 }
             }
+            // Pairs of rows `(2i, 2i + 1)` in the panel's columns.
+            let pairs_safe = (col_panel * NR..mat.cols().min((col_panel + 1) * NR)).all(|x| {
+                (0..mat.rows()).step_by(2).all(|y| {
+                    let b0 = mat[[y, x]];
+                    let b1 = mat.get([y + 1, x]).copied().unwrap_or(0);
+                    i16_pair_safe(b0, b1)
+                })
+            });
             let meta = PackedBMeta {
                 col_sums,
                 zero_points: std::array::from_fn(|c| {
@@ -638,6 +701,7 @@ mod tests {
                         .copied()
                         .unwrap_or(0) as i32
                 }),
+                i16_pair_safe: pairs_safe as i32,
             };
             buf.extend_from_slice(cast_slice(meta.as_bytes()).unwrap());
         }
@@ -757,6 +821,104 @@ mod tests {
         }
         test_pack_b::<K_TILE_I8DOT>();
         test_pack_b::<K_TILE_I8MM>();
+    }
+
+    #[test]
+    fn test_i16_pair_safe() {
+        // Pairs that cannot overflow `255 * b0 + 255 * b1`.
+        for (b0, b1) in [
+            (0, 0),
+            (127, 1),
+            (1, 127),
+            (64, 64),
+            (-128, 0),
+            (0, -128),
+            (-64, -64),
+            (127, -128),
+            (-128, 127),
+        ] {
+            assert!(i16_pair_safe(b0, b1), "({b0}, {b1}) should be safe");
+            assert!((255 * (b0 as i32 + b1 as i32)).max(0) <= i16::MAX as i32);
+        }
+
+        // Pairs that can.
+        for (b0, b1) in [
+            (127, 2),
+            (2, 127),
+            (64, 65),
+            (127, 127),
+            (-128, -1),
+            (-1, -128),
+            (-65, -64),
+            (-128, -128),
+        ] {
+            assert!(!i16_pair_safe(b0, b1), "({b0}, {b1}) should be unsafe");
+            let sum = 255 * (b0 as i32 + b1 as i32);
+            assert!(sum > i16::MAX as i32 || sum < i16::MIN as i32);
+        }
+    }
+
+    #[test]
+    fn test_pack_b_pair_safe_flag() {
+        const NR: usize = 8;
+
+        // Weights in [-64, 63] are always safe, and full-range ones usually
+        // are not. The reference packer computes the flag independently.
+        let mut rng = XorShiftRng::new(1234);
+        for k in [1, 2, 3, 4, 5, 8, 33] {
+            for n in [1, 7, 8, 9, 20] {
+                let small =
+                    NdTensor::<i8, 2>::from_simple_fn([k, n], || (rng.next_u64() % 128) as i8 - 64);
+                let packed = pack_b_matrix::<NR, K_TILE_I8DOT>(small.view(), None);
+                assert_eq!(
+                    packed,
+                    reference_pack_b::<NR, K_TILE_I8DOT>(small.view(), None)
+                );
+                let panel_stride = packed_b_layout::<NR, K_TILE_I8DOT>(k, n).panel_stride();
+                for panel in cast_slice::<i8, u8>(&packed).unwrap().chunks(panel_stride) {
+                    let (_, meta) = extract_packed_b::<NR>(panel);
+                    assert_eq!(meta.i16_pair_safe, 1, "k={k} n={n}");
+                }
+
+                let full = NdTensor::<i8, 2>::rand([k, n], &mut rng);
+                let packed = pack_b_matrix::<NR, K_TILE_I8DOT>(full.view(), None);
+                assert_eq!(
+                    packed,
+                    reference_pack_b::<NR, K_TILE_I8DOT>(full.view(), None)
+                );
+            }
+        }
+
+        // One unsafe pair, in the last column of the second panel, makes
+        // only that panel unsafe. Rows 4 and 5 are a pair, rows 5 and 6 are
+        // not.
+        let mut mat = NdTensor::<i8, 2>::zeros([9, 20]);
+        mat[[5, 15]] = 127;
+        mat[[6, 15]] = 127;
+        mat[[4, 3]] = 100;
+        mat[[5, 3]] = -100;
+        let packed = pack_b_matrix::<NR, K_TILE_I8DOT>(mat.view(), None);
+        let panel_stride = packed_b_layout::<NR, K_TILE_I8DOT>(9, 20).panel_stride();
+        let flags: Vec<i32> = cast_slice::<i8, u8>(&packed)
+            .unwrap()
+            .chunks(panel_stride)
+            .map(|panel| extract_packed_b::<NR>(panel).1.i16_pair_safe)
+            .collect();
+        assert_eq!(flags, [1, 1, 1]);
+
+        mat[[4, 15]] = 2;
+        let packed = pack_b_matrix::<NR, K_TILE_I8DOT>(mat.view(), None);
+        let flags: Vec<i32> = cast_slice::<i8, u8>(&packed)
+            .unwrap()
+            .chunks(panel_stride)
+            .map(|panel| extract_packed_b::<NR>(panel).1.i16_pair_safe)
+            .collect();
+        assert_eq!(flags, [1, 0, 1]);
+
+        // The u8 variant does not check pairs.
+        let packed = pack_b_matrix_cast_u8::<NR, K_TILE_I8DOT>(mat.view());
+        let (_, meta) = extract_packed_b::<NR>(&packed[..panel_stride]);
+        assert_eq!(meta.i16_pair_safe, 0);
     }
 
     #[test]

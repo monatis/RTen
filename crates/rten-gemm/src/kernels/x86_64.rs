@@ -509,10 +509,6 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
         Self::NR
     }
 
-    fn may_saturate(&self) -> bool {
-        true
-    }
-
     fn im2col_row_count_step(&self) -> usize {
         4
     }
@@ -627,23 +623,35 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
         let (b, b_meta) = packing::int8::extract_packed_b::<{ Self::NR }>(b);
 
         const NR_REGS: usize = Avx2Int8Kernel::NR / AVX2_X32_LANES;
-        unsafe {
-            simd_int8_gemm::<_, _, { Self::MR }, { Self::NR }, NR_REGS>(
-                self.isa,
-                tile_ptr,
-                tile_row_stride,
-                a_data,
-                b,
-                used_rows,
-                used_cols,
-                depth,
-                beta != 0, // accumulate
-                a_meta.zero_points,
-                b_meta.zero_points,
-                &a_meta.row_sums,
-                &b_meta.col_sums,
-                self.isa,
-            )
+        macro_rules! gemm_with_dot {
+            ($dot:expr) => {
+                unsafe {
+                    simd_int8_gemm::<_, _, { Self::MR }, { Self::NR }, NR_REGS>(
+                        self.isa,
+                        tile_ptr,
+                        tile_row_stride,
+                        a_data,
+                        b,
+                        used_rows,
+                        used_cols,
+                        depth,
+                        beta != 0, // accumulate
+                        a_meta.zero_points,
+                        b_meta.zero_points,
+                        &a_meta.row_sums,
+                        &b_meta.col_sums,
+                        $dot,
+                    )
+                }
+            };
+        }
+
+        if b_meta.i16_pair_safe != 0 {
+            // Faster, and exact because no pair of weights in this panel can
+            // overflow a 16-bit sum.
+            gemm_with_dot!(Avx2MaddubsDot { _isa: self.isa })
+        } else {
+            gemm_with_dot!(self.isa)
         }
     }
 
@@ -689,6 +697,52 @@ unsafe impl Int8DotProduct for Avx2Isa {
 
     /// Compute 8x dot products between `u8` values in `a`, `i8` values in `b` and
     /// add the `i32` results to `c`.
+    ///
+    /// The result is exact for all inputs. `vpmaddubsw`, the usual instruction
+    /// for this without VNNI, adds pairs of `u8 x i8` products into an `i16`
+    /// with saturation, so it gives wrong results unless the weights are
+    /// limited to 7 bits. Instead the even and odd bytes of each 16-bit lane
+    /// are widened to 16 bits (zero-extended for `u8`, sign-extended for `i8`)
+    /// and multiplied with `vpmaddwd`, which sums pairs of products into
+    /// `i32` without loss.
+    #[inline]
+    fn dot_product(self, a: Self::X8, b: Self::X8, c: Self::I32) -> Self::I32 {
+        use core::arch::x86_64::{
+            _mm256_add_epi32, _mm256_and_si256, _mm256_madd_epi16, _mm256_set1_epi16,
+            _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srli_epi16,
+        };
+
+        unsafe {
+            // Bytes 0 and 2 of each 32-bit lane, as 16-bit values.
+            let a_even = _mm256_and_si256(a.0, _mm256_set1_epi16(0x00FF));
+            let b_even = _mm256_srai_epi16(_mm256_slli_epi16(b.0, 8), 8);
+            // Bytes 1 and 3 of each 32-bit lane, as 16-bit values.
+            let a_odd = _mm256_srli_epi16(a.0, 8);
+            let b_odd = _mm256_srai_epi16(b.0, 8);
+
+            let even = _mm256_madd_epi16(a_even, b_even);
+            let odd = _mm256_madd_epi16(a_odd, b_odd);
+            _mm256_add_epi32(c.0, _mm256_add_epi32(even, odd)).into()
+        }
+    }
+}
+
+/// `u8 x i8 -> i32` dot product for AVX2 using `vpmaddubsw`.
+///
+/// This adds each pair of `u8 x i8` products into an `i16` with saturation,
+/// so it is exact only if every pair of `i8` values `(2i, 2i + 1)` passes
+/// [`i16_pair_safe`](packing::int8::i16_pair_safe). It is used for packed
+/// panels of B where that was checked during packing.
+#[derive(Copy, Clone)]
+struct Avx2MaddubsDot {
+    _isa: Avx2Isa,
+}
+
+// Safety: Avx2Isa can only be constructed if AVX2 is supported.
+unsafe impl Int8DotProduct for Avx2MaddubsDot {
+    type X8 = I8x32;
+    type I32 = I32x8;
+
     #[inline]
     fn dot_product(self, a: Self::X8, b: Self::X8, c: Self::I32) -> Self::I32 {
         use core::arch::x86_64::{
@@ -731,10 +785,6 @@ unsafe impl Kernel<u8, i8, i32> for Avx512Int8Kernel {
 
     fn nr(&self) -> usize {
         Self::NR
-    }
-
-    fn may_saturate(&self) -> bool {
-        self.vnni_dot.is_none()
     }
 
     fn im2col_row_count_step(&self) -> usize {
@@ -853,44 +903,38 @@ unsafe impl Kernel<u8, i8, i32> for Avx512Int8Kernel {
         let (b, b_meta) = packing::int8::extract_packed_b::<{ Self::NR }>(b);
 
         const NR_REGS: usize = Avx512Int8Kernel::NR / AVX512_X32_LANES;
+        macro_rules! gemm_with_dot {
+            ($dot:expr) => {
+                unsafe {
+                    simd_int8_gemm::<_, _, { Self::MR }, { Self::NR }, NR_REGS>(
+                        self.isa,
+                        tile_ptr,
+                        tile_row_stride,
+                        a_data,
+                        b,
+                        used_rows,
+                        used_cols,
+                        depth,
+                        beta != 0, // accumulate
+                        a_meta.zero_points,
+                        b_meta.zero_points,
+                        &a_meta.row_sums,
+                        &b_meta.col_sums,
+                        $dot,
+                    )
+                }
+            };
+        }
+
         if let Some(vnni_dot) = self.vnni_dot {
-            unsafe {
-                simd_int8_gemm::<_, _, { Self::MR }, { Self::NR }, NR_REGS>(
-                    self.isa,
-                    tile_ptr,
-                    tile_row_stride,
-                    a_data,
-                    b,
-                    used_rows,
-                    used_cols,
-                    depth,
-                    beta != 0, // accumulate
-                    a_meta.zero_points,
-                    b_meta.zero_points,
-                    &a_meta.row_sums,
-                    &b_meta.col_sums,
-                    vnni_dot,
-                )
-            }
+            gemm_with_dot!(vnni_dot)
+        } else if b_meta.i16_pair_safe != 0 {
+            // Faster, and exact because no pair of weights in this panel can
+            // overflow a 16-bit sum.
+            gemm_with_dot!(Avx512MaddubsDot { _isa: self.isa })
         } else {
-            unsafe {
-                simd_int8_gemm::<_, _, { Self::MR }, { Self::NR }, NR_REGS>(
-                    self.isa,
-                    tile_ptr,
-                    tile_row_stride,
-                    a_data,
-                    b,
-                    used_rows,
-                    used_cols,
-                    depth,
-                    beta != 0, // accumulate
-                    a_meta.zero_points,
-                    b_meta.zero_points,
-                    &a_meta.row_sums,
-                    &b_meta.col_sums,
-                    self.isa, // Use non-VNNI dot product
-                )
-            }
+            // Exact non-VNNI dot product.
+            gemm_with_dot!(self.isa)
         }
     }
 
@@ -960,6 +1004,45 @@ unsafe impl Int8DotProduct for Avx512Isa {
 
     /// Compute 16 dot products between `u8` values in `a`, `i8` values in `b` and
     /// add the `i32` results to `c`.
+    ///
+    /// The result is exact for all inputs. See the AVX2 implementation for
+    /// why this does not use `vpmaddubsw`.
+    #[inline]
+    fn dot_product(self, a: I8x64, b: I8x64, c: I32x16) -> I32x16 {
+        use core::arch::x86_64::{
+            _mm512_add_epi32, _mm512_and_si512, _mm512_madd_epi16, _mm512_set1_epi16,
+            _mm512_slli_epi16, _mm512_srai_epi16, _mm512_srli_epi16,
+        };
+
+        unsafe {
+            // Bytes 0 and 2 of each 32-bit lane, as 16-bit values.
+            let a_even = _mm512_and_si512(a.0, _mm512_set1_epi16(0x00FF));
+            let b_even = _mm512_srai_epi16(_mm512_slli_epi16(b.0, 8), 8);
+            // Bytes 1 and 3 of each 32-bit lane, as 16-bit values.
+            let a_odd = _mm512_srli_epi16(a.0, 8);
+            let b_odd = _mm512_srai_epi16(b.0, 8);
+
+            let even = _mm512_madd_epi16(a_even, b_even);
+            let odd = _mm512_madd_epi16(a_odd, b_odd);
+            _mm512_add_epi32(c.0, _mm512_add_epi32(even, odd)).into()
+        }
+    }
+}
+
+/// `u8 x i8 -> i32` dot product for AVX-512 using `vpmaddubsw`.
+///
+/// Exact only for panels of B whose pairs of values pass
+/// [`i16_pair_safe`](packing::int8::i16_pair_safe). See [`Avx2MaddubsDot`].
+#[derive(Copy, Clone)]
+struct Avx512MaddubsDot {
+    _isa: Avx512Isa,
+}
+
+// Safety: Avx512Isa can only be constructed if AVX-512 is supported.
+unsafe impl Int8DotProduct for Avx512MaddubsDot {
+    type X8 = I8x64;
+    type I32 = I32x16;
+
     #[inline]
     fn dot_product(self, a: I8x64, b: I8x64, c: I32x16) -> I32x16 {
         use core::arch::x86_64::{

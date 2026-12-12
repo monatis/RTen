@@ -410,6 +410,8 @@ impl Im2Col<'_, i8> {
                 } else {
                     [zero_point as i32; NR]
                 },
+                // Pairs of image values are not checked.
+                i16_pair_safe: 0,
             };
             let meta_bytes = meta.as_bytes();
             for (i, byte) in meta_bytes.iter().enumerate() {
