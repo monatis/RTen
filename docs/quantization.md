@@ -139,8 +139,11 @@ or "DL Boost". VNNI comes in several flavors:
 and
 [AVX-VNNI](https://en.wikipedia.org/wiki/Advanced_Vector_Extensions#AVX-VNNI,_AVX-IFMA).
 
-RTen currently supports the AVX512-VNNI variant. Future updates will add
-AVX-VNNI support.
+RTen supports both variants in its int8 GEMM kernels: AVX512-VNNI, and
+AVX-VNNI, the 256-bit form found on CPUs such as Intel Alder Lake, which have no
+AVX-512. The int8 kernel used by `MatMulNBits` uses AVX512-VNNI where
+available and `VPMADDUBSW` otherwise, which cannot saturate with its 4-bit
+weights.
 
 #### WebAssembly
 

@@ -483,22 +483,52 @@ unsafe impl Kernel<f32, f32, f32> for Avx512Kernel {
 // K tile size for int8 kernels.
 const K_TILE: usize = 4;
 
-pub struct Avx2Int8Kernel {
+/// Int8 kernel for x64 CPUs that support AVX2.
+///
+/// `VNNI = true` gives [`AvxVnniInt8Kernel`], which also requires AVX-VNNI and
+/// computes dot products with VEX-encoded `vpdpbusd`. Both variants use the
+/// same tile sizes and packing.
+pub struct Avx2Int8KernelImpl<const VNNI: bool> {
     isa: Avx2Isa,
+
+    /// Set if and only if `VNNI` is true.
+    vnni_dot: Option<AvxVnniDotProduct>,
 }
 
-impl Avx2Int8Kernel {
-    const MR: usize = 6;
-    const NR: usize = 16;
+/// Int8 kernel for x64 CPUs that support AVX2.
+pub type Avx2Int8Kernel = Avx2Int8KernelImpl<false>;
+
+/// Int8 kernel for x64 CPUs that support AVX2 and AVX-VNNI (eg. Intel Alder
+/// Lake and later).
+pub type AvxVnniInt8Kernel = Avx2Int8KernelImpl<true>;
+
+// Tile sizes of `Avx2Int8KernelImpl`. These are free constants because
+// `Self::MR` cannot be used as a const generic argument in a generic impl.
+const AVX2_INT8_MR: usize = 6;
+const AVX2_INT8_NR: usize = 16;
+
+impl<const VNNI: bool> Avx2Int8KernelImpl<VNNI> {
+    const MR: usize = AVX2_INT8_MR;
+    const NR: usize = AVX2_INT8_NR;
 }
 
-unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
+unsafe impl<const VNNI: bool> Kernel<u8, i8, i32> for Avx2Int8KernelImpl<VNNI> {
     fn new() -> Option<Self> {
-        Avx2Isa::new().map(|isa| Avx2Int8Kernel { isa })
+        let isa = Avx2Isa::new()?;
+        let vnni_dot = if VNNI {
+            Some(AvxVnniDotProduct::new(isa)?)
+        } else {
+            None
+        };
+        Some(Self { isa, vnni_dot })
     }
 
     fn name(&self) -> &'static str {
-        "x86_64-u8i8i32-avx2"
+        if VNNI {
+            "x86_64-u8i8i32-avxvnni"
+        } else {
+            "x86_64-u8i8i32-avx2"
+        }
     }
 
     fn mr(&self) -> usize {
@@ -520,7 +550,7 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
         cols: usize,
         _quant: Option<QuantParams<u8>>,
     ) -> PackedLayout {
-        let mut layout = packing::int8::packed_a_layout::<{ Self::MR }, K_TILE>(rows, cols);
+        let mut layout = packing::int8::packed_a_layout::<AVX2_INT8_MR, K_TILE>(rows, cols);
         layout.must_pack = true;
         layout
     }
@@ -534,7 +564,7 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
         quant: Option<QuantParams<u8>>,
     ) {
         let out = cast_uninit_mut_slice(out).unwrap();
-        packing::int8::pack_a::<{ Self::MR }, K_TILE>(
+        packing::int8::pack_a::<AVX2_INT8_MR, K_TILE>(
             out,
             a.slice((rows.clone(), cols)),
             quant.map(|q| &q.zero_point[rows]),
@@ -547,7 +577,7 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
         cols: usize,
         _quant: Option<QuantParams<i8>>,
     ) -> PackedLayout {
-        packing::int8::packed_b_layout::<{ Self::NR }, K_TILE>(rows, cols)
+        packing::int8::packed_b_layout::<AVX2_INT8_NR, K_TILE>(rows, cols)
     }
 
     fn pack_b_block(
@@ -559,7 +589,7 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
         quant: Option<QuantParams<i8>>,
     ) {
         let out = cast_uninit_mut_slice(out).unwrap();
-        packing::int8::pack_b::<{ Self::NR }, K_TILE>(
+        packing::int8::pack_b::<AVX2_INT8_NR, K_TILE>(
             out,
             b.slice((rows, cols.clone())),
             quant.map(|q| &q.zero_point[cols]),
@@ -619,14 +649,14 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
             Lhs::Unpacked { .. } => panic!("lhs must be packed"),
         };
 
-        let (a_data, a_meta) = packing::int8::extract_packed_a::<{ Self::MR }>(a_data);
-        let (b, b_meta) = packing::int8::extract_packed_b::<{ Self::NR }>(b);
+        let (a_data, a_meta) = packing::int8::extract_packed_a::<AVX2_INT8_MR>(a_data);
+        let (b, b_meta) = packing::int8::extract_packed_b::<AVX2_INT8_NR>(b);
 
         const NR_REGS: usize = Avx2Int8Kernel::NR / AVX2_X32_LANES;
         macro_rules! gemm_with_dot {
             ($dot:expr) => {
                 unsafe {
-                    simd_int8_gemm::<_, _, { Self::MR }, { Self::NR }, NR_REGS>(
+                    simd_int8_gemm::<_, _, AVX2_INT8_MR, AVX2_INT8_NR, NR_REGS>(
                         self.isa,
                         tile_ptr,
                         tile_row_stride,
@@ -646,12 +676,13 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
             };
         }
 
-        if b_meta.i16_pair_safe != 0 {
+        match (VNNI, self.vnni_dot) {
+            // `vpdpbusd` is exact for all inputs.
+            (true, Some(vnni_dot)) => gemm_with_dot!(vnni_dot),
             // Faster, and exact because no pair of weights in this panel can
             // overflow a 16-bit sum.
-            gemm_with_dot!(Avx2MaddubsDot { _isa: self.isa })
-        } else {
-            gemm_with_dot!(self.isa)
+            _ if b_meta.i16_pair_safe != 0 => gemm_with_dot!(Avx2MaddubsDot { _isa: self.isa }),
+            _ => gemm_with_dot!(self.isa),
         }
     }
 
@@ -669,19 +700,26 @@ unsafe impl Kernel<u8, i8, i32> for Avx2Int8Kernel {
         let out = out.as_bool_beta();
 
         #[target_feature(enable = "avx2")]
-        unsafe fn gemv_impl(
+        unsafe fn gemv_impl<D: Int8DotProduct<X8 = I8x32, I32 = I32x8> + Copy>(
             isa: Avx2Isa,
             out: MatVecOutput<i32, bool>,
             a: &[u8],
             b: Matrix<i8>,
             a_zero: u8,
             b_zero: Option<&[i8]>,
+            dot: D,
         ) {
-            simd_int8_gemv::<_, false /* CAST_B_U8 */>(isa, out, a, b, a_zero, b_zero, isa)
+            simd_int8_gemv::<_, false /* CAST_B_U8 */>(isa, out, a, b, a_zero, b_zero, dot)
         }
 
-        // Safety: AVX2 is supported if this kernel was constructed.
-        unsafe { gemv_impl(self.isa, out, a, b, a_zero, b_zero) }
+        // Safety: AVX2 is supported if this kernel was constructed, and
+        // AVX-VNNI if `vnni_dot` is set.
+        unsafe {
+            match (VNNI, self.vnni_dot) {
+                (true, Some(vnni_dot)) => gemv_impl(self.isa, out, a, b, a_zero, b_zero, vnni_dot),
+                _ => gemv_impl(self.isa, out, a, b, a_zero, b_zero, self.isa),
+            }
+        }
     }
 }
 
@@ -755,6 +793,65 @@ unsafe impl Int8DotProduct for Avx2MaddubsDot {
             _mm256_add_epi32(c.0, tmp).into()
         }
     }
+}
+
+/// `u8 x i8 -> i32` dot product using AVX-VNNI: VEX-encoded `vpdpbusd` on
+/// 256-bit registers. Exact for all inputs.
+#[derive(Copy, Clone)]
+struct AvxVnniDotProduct {
+    _isa: Avx2Isa,
+}
+
+impl AvxVnniDotProduct {
+    fn new(isa: Avx2Isa) -> Option<Self> {
+        detect_avx_vnni().then_some(Self { _isa: isa })
+    }
+}
+
+// Safety: AvxVnniDotProduct can only be constructed if AVX2 and AVX-VNNI are
+// supported.
+unsafe impl Int8DotProduct for AvxVnniDotProduct {
+    type X8 = I8x32;
+    type I32 = I32x8;
+
+    /// Compute 8x dot products between `u8` values in `a`, `i8` values in `b` and
+    /// add the `i32` results to `c`.
+    #[inline]
+    fn dot_product(self, a: I8x32, b: I8x32, c: I32x8) -> I32x8 {
+        unsafe { avx_vnni_u8i8i32_dot_product(a, b, c) }
+    }
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn avx_vnni_u8i8i32_dot_product(a: I8x32, b: I8x32, mut c: I32x8) -> I32x8 {
+    // As for AVX-512 VNNI, inline asm avoids enabling the `avxvnni` target
+    // feature for the whole kernel. The `{vex}` prefix selects the AVX-VNNI
+    // encoding: without it the assembler emits the EVEX (AVX512-VNNI) form,
+    // which faults on CPUs without AVX-512.
+    use std::arch::asm;
+    unsafe {
+        asm! {
+            "{{vex}} vpdpbusd {result}, {a}, {b}",
+            result = inout(ymm_reg) c.0,
+            a = in(ymm_reg) a.0,
+            b = in(ymm_reg) b.0,
+            options(pure, nomem, nostack, preserves_flags)
+        }
+    }
+    c
+}
+
+/// Detect availability of AVX-VNNI instructions using cpuid (leaf 7,
+/// sub-leaf 1, EAX bit 4).
+///
+/// This function only returns valid results if AVX2 is supported.
+fn detect_avx_vnni() -> bool {
+    use core::arch::x86_64::__cpuid_count;
+
+    // Sub-leaf 1 is valid only if leaf 7, sub-leaf 0 reports it in EAX.
+    let max_subleaf = __cpuid_count(7, 0).eax;
+    max_subleaf >= 1 && __cpuid_count(7, 1).eax & (1 << 4) != 0
 }
 
 pub struct Avx512Int8Kernel {
@@ -1131,7 +1228,7 @@ fn detect_avx512_vnni() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::detect_avx512_vnni;
+    use super::{AvxVnniInt8Kernel, Kernel, detect_avx_vnni, detect_avx512_vnni};
 
     #[test]
     fn test_vnni_detect() {
@@ -1142,5 +1239,24 @@ mod tests {
         if is_x86_feature_detected!("avx512vnni") {
             assert!(have_vnni);
         }
+    }
+
+    #[test]
+    fn test_avx_vnni_detect() {
+        // `is_x86_feature_detected` also checks that the OS saves the
+        // registers, so it may return false where cpuid alone returns true,
+        // but the converse is not true.
+        if is_x86_feature_detected!("avxvnni") {
+            assert!(detect_avx_vnni());
+        }
+
+        // The AVX-VNNI kernel is available iff AVX2 and AVX-VNNI are.
+        let have_avx2 = is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+            && is_x86_feature_detected!("f16c");
+        assert_eq!(
+            AvxVnniInt8Kernel::new().is_some(),
+            have_avx2 && detect_avx_vnni()
+        );
     }
 }

@@ -666,6 +666,7 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         {
             kernels.add::<super::x86_64::Avx2Int8Kernel>();
+            kernels.add::<super::x86_64::AvxVnniInt8Kernel>();
             kernels.add::<super::x86_64::Avx512Int8Kernel>();
         }
 

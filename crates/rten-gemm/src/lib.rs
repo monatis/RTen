@@ -174,6 +174,8 @@ enum Int8KernelType {
     #[cfg(target_arch = "x86_64")]
     Avx2,
     #[cfg(target_arch = "x86_64")]
+    AvxVnni,
+    #[cfg(target_arch = "x86_64")]
     Avx512,
 
     #[cfg(target_arch = "aarch64")]
@@ -615,6 +617,8 @@ impl WithKernel for GemmExecutor<u8, i8, i32> {
             Int8KernelType::Avx512 => Self::from_kernel::<kernels::x86_64::Avx512Int8Kernel>(),
             #[cfg(target_arch = "x86_64")]
             Int8KernelType::Avx2 => Self::from_kernel::<kernels::x86_64::Avx2Int8Kernel>(),
+            #[cfg(target_arch = "x86_64")]
+            Int8KernelType::AvxVnni => Self::from_kernel::<kernels::x86_64::AvxVnniInt8Kernel>(),
             #[cfg(target_arch = "aarch64")]
             Int8KernelType::ArmNeon => Self::from_kernel::<kernels::aarch64::ArmInt8MlalKernel>(),
             #[cfg(target_arch = "aarch64")]
@@ -634,6 +638,7 @@ impl WithKernel for GemmExecutor<u8, i8, i32> {
         #[cfg(target_arch = "x86_64")]
         {
             types.push(Int8KernelType::Avx512);
+            types.push(Int8KernelType::AvxVnni);
             types.push(Int8KernelType::Avx2);
         }
 
@@ -665,6 +670,7 @@ impl Default for GemmExecutor<u8, i8, i32> {
         #[cfg(target_arch = "x86_64")]
         {
             try_kernel!(Int8KernelType::Avx512);
+            try_kernel!(Int8KernelType::AvxVnni);
             try_kernel!(Int8KernelType::Avx2);
         }
         #[cfg(target_arch = "aarch64")]
