@@ -94,7 +94,7 @@ impl BlockQuantizedGemm {
         let lhs = lhs.to_contiguous();
 
         let lhs_quant: Option<(NdTensor<i8, 4>, NdTensor<f32, 3>)> =
-            if matches!(self.mode, ComputeMode::Int8) && m == 1 {
+            if matches!(self.mode, ComputeMode::Int8) {
                 Some(quantize(lhs.view(), rhs.elements_per_block()))
             } else {
                 None
@@ -102,6 +102,42 @@ impl BlockQuantizedGemm {
 
         let col_block = 16;
         for (b, out_mat) in out.chunks_mut(n * m).enumerate() {
+            if let Some((lhs_data, lhs_scales)) = &lhs_quant
+                && m > 1
+            {
+                // Quantized matrix: process rows in groups that share each
+                // unpacked vblock of the RHS.
+                let row_data = |row: usize| lhs_data.slice((b, row)).data().unwrap();
+                let row_scales = |row: usize| lhs_scales.slice((b, row)).data().unwrap();
+                let mut out_rows = out_mat.chunks_mut(n);
+                let mut row = 0;
+                while row < m {
+                    let group = match m - row {
+                        4.. => 4,
+                        2 | 3 => 2,
+                        _ => 1,
+                    };
+                    macro_rules! rows {
+                        ($r:literal) => {
+                            gemm_quant_rows::<$r>(
+                                std::array::from_fn(|_| out_rows.next().unwrap()),
+                                std::array::from_fn(|i| row_data(row + i)),
+                                std::array::from_fn(|i| row_scales(row + i)),
+                                rhs,
+                                col_block,
+                            )
+                        };
+                    }
+                    match group {
+                        4 => rows!(4),
+                        2 => rows!(2),
+                        _ => rows!(1),
+                    }
+                    row += group;
+                }
+                continue;
+            }
+
             // The handling of multiple rows here is inefficient. This is
             // because the initial focus is on efficient vector-matrix products.
             for (row, out_row) in out_mat.chunks_mut(n).enumerate() {
@@ -652,6 +688,265 @@ impl<'a> SimdInt8DotOp for VecDotMatrixQuant<'a> {
     }
 }
 
+/// Zero point of the 4-bit elements, subtracted after the dot product when
+/// the dot product's first operand is unsigned.
+const U4_ZERO_POINT: i32 = 8;
+
+/// Compute `U4_ZERO_POINT` times the sum of each group of 4 consecutive
+/// elements of a quantized LHS row.
+///
+/// These are the values that [`VecDotMatrixQuant`] computes for every column
+/// with a dot product against ones; computing them once per row gives the
+/// same `i32` values.
+fn lhs_zero_point_sums(row: &[i8]) -> Vec<i32> {
+    row.chunks(4)
+        .map(|group| U4_ZERO_POINT * group.iter().map(|&x| x as i32).sum::<i32>())
+        .collect()
+}
+
+/// Multiply `R` rows of an int8-quantized LHS by an int4-quantized RHS.
+///
+/// This computes the same values as [`VecDotMatrixQuant`] for each row, in
+/// the same order, but unpacks each vblock of the RHS once for all `R` rows
+/// and uses zero point sums computed once per row.
+struct RowsDotMatrixQuant<'a, const R: usize> {
+    /// Quantized LHS rows, each with `rhs.rows()` elements.
+    lhs_data: [&'a [i8]; R],
+    /// Scale of each block of each LHS row.
+    lhs_scales: [&'a [f32]; R],
+    /// Output of [`lhs_zero_point_sums`] for each LHS row.
+    lhs_zero_sums: [&'a [i32]; R],
+    rhs: BlockQuantizedMatrix<'a, f32>,
+    /// Output for each row, with `rhs.cols()` elements.
+    out: [&'a mut [MaybeUninit<f32>]; R],
+}
+
+impl<'a, const R: usize> RowsDotMatrixQuant<'a, R> {
+    #[inline(always)]
+    fn eval_impl<I: Int8DotIsa, const SCALES_PER_VBLOCK: usize>(self, isa: I) {
+        let ops = isa.isa().f32();
+        let i8_ops = isa.isa().i8();
+        let u8_ops = isa.isa().u8();
+        let i32_ops = isa.isa().i32();
+
+        let RowsDotMatrixQuant {
+            lhs_data,
+            lhs_scales,
+            lhs_zero_sums,
+            rhs,
+            out,
+        } = self;
+
+        let rhs_data = rhs.quant.data();
+        let rhs_cols = rhs_data.chunks_exact(rhs.blocks_per_column() * rhs.bytes_per_block());
+        let scale_blocks = rhs.scales.data().chunks_exact(rhs.blocks_per_column());
+
+        // See `VecDotMatrixQuant::eval_impl`.
+        let elements_per_vec = u8_ops.len() * 2;
+        let elements_per_block = rhs.elements_per_block();
+        let vecs_per_block = elements_per_block / elements_per_vec;
+        let blocks_per_vec = elements_per_vec.div_ceil(elements_per_block);
+        let n_tail_blocks = rhs.blocks_per_column() % blocks_per_vec;
+
+        let vecs_per_block_log2 = if vecs_per_block != 0 {
+            debug_assert!(vecs_per_block.is_power_of_two());
+            vecs_per_block.ilog2()
+        } else {
+            0
+        };
+
+        let lo_half_mask = ops.first_n_mask(ops.len() / 2);
+        let lo_quad_mask = ops.first_n_mask(ops.len() / 4);
+        let lo_three_quads_mask = ops.first_n_mask(3 * ops.len() / 4);
+
+        let zero_point = i8_ops.splat(8);
+        let lo_mask = u8_ops.splat(0x0F);
+        let vlen = u8_ops.len();
+        let i32_len = i32_ops.len();
+        let zero_i32 = i32_ops.zero();
+        let n_vblocks = rhs.rows() / (vlen * 2);
+
+        for (col_idx, (col, col_scales)) in rhs_cols.zip(scale_blocks).enumerate() {
+            let mut acc = [[ops.zero(); 2]; R];
+
+            let col_vblocks = col.chunks_exact(vlen);
+            let col_tail = col_vblocks.remainder();
+
+            for (vblock_idx, col_vblock) in col_vblocks.enumerate() {
+                // Load and unpack packed u4 values, once for all rows.
+                let rhs_vblock = u8_ops.load(col_vblock);
+                let lo = u8_ops.and(rhs_vblock, lo_mask);
+                let hi = u8_ops.shift_right::<4>(rhs_vblock);
+                let (lo, hi) = (
+                    u8_ops.interleave_low(lo, hi),
+                    u8_ops.interleave_high(lo, hi),
+                );
+                let mut lo = i8_ops.from_bits(lo.to_bits());
+                let mut hi = i8_ops.from_bits(hi.to_bits());
+
+                if !I::LHS_UNSIGNED {
+                    lo = i8_ops.sub(lo, zero_point);
+                    hi = i8_ops.sub(hi, zero_point);
+                }
+
+                for r in 0..R {
+                    let row_vblock = &lhs_data[r][vblock_idx * vlen * 2..][..vlen * 2];
+                    let [lhs_lo, lhs_hi] = i8_ops.load_many::<2>(row_vblock);
+
+                    let mut dot_lo = isa.dot(lo, lhs_lo, zero_i32);
+                    let mut dot_hi = isa.dot(hi, lhs_hi, zero_i32);
+
+                    if I::LHS_UNSIGNED {
+                        let sums = &lhs_zero_sums[r][vblock_idx * vlen * 2 / 4..][..i32_len * 2];
+                        let [sum_lo, sum_hi] = i32_ops.load_many::<2>(sums);
+                        dot_lo = i32_ops.sub(dot_lo, sum_lo);
+                        dot_hi = i32_ops.sub(dot_hi, sum_hi);
+                    }
+
+                    let float_lo = i32_ops.to_float(dot_lo);
+                    let float_hi = i32_ops.to_float(dot_hi);
+                    let row_scales = lhs_scales[r];
+
+                    match SCALES_PER_VBLOCK {
+                        1 => {
+                            let col_scale = col_scales[vblock_idx >> vecs_per_block_log2];
+                            let row_scale = row_scales[vblock_idx >> vecs_per_block_log2];
+                            let scale = ops.splat(col_scale * row_scale);
+                            acc[r][0] = ops.mul_add(float_lo, scale, acc[r][0]);
+                            acc[r][1] = ops.mul_add(float_hi, scale, acc[r][1]);
+                        }
+                        2 => {
+                            let block_idx = vblock_idx * 2;
+                            let scale_lo = ops.splat(col_scales[block_idx] * row_scales[block_idx]);
+                            let scale_hi =
+                                ops.splat(col_scales[block_idx + 1] * row_scales[block_idx + 1]);
+                            acc[r][0] = ops.mul_add(float_lo, scale_lo, acc[r][0]);
+                            acc[r][1] = ops.mul_add(float_hi, scale_hi, acc[r][1]);
+                        }
+                        4 => {
+                            let block_idx = vblock_idx * 4;
+                            let scale_a = ops.splat(col_scales[block_idx] * row_scales[block_idx]);
+                            let scale_b =
+                                ops.splat(col_scales[block_idx + 1] * row_scales[block_idx + 1]);
+                            let scale_c =
+                                ops.splat(col_scales[block_idx + 2] * row_scales[block_idx + 2]);
+                            let scale_d =
+                                ops.splat(col_scales[block_idx + 3] * row_scales[block_idx + 3]);
+                            let scale_ab = ops.select(scale_a, scale_b, lo_half_mask);
+                            let scale_cd = ops.select(scale_c, scale_d, lo_half_mask);
+                            acc[r][0] = ops.mul_add(float_lo, scale_ab, acc[r][0]);
+                            acc[r][1] = ops.mul_add(float_hi, scale_cd, acc[r][1]);
+                        }
+                        8 => {
+                            let block_idx = vblock_idx * 8;
+                            let scales: [<I::Isa as Isa>::F32; 8] = std::array::from_fn(|i| {
+                                ops.splat(col_scales[block_idx + i] * row_scales[block_idx + i])
+                            });
+                            let scales_01 = ops.select(scales[0], scales[1], lo_quad_mask);
+                            let scales_23 = ops.select(scales[2], scales[3], lo_three_quads_mask);
+                            let scales_0123 = ops.select(scales_01, scales_23, lo_half_mask);
+                            let scales_45 = ops.select(scales[4], scales[5], lo_quad_mask);
+                            let scales_67 = ops.select(scales[6], scales[7], lo_three_quads_mask);
+                            let scales_4567 = ops.select(scales_45, scales_67, lo_half_mask);
+                            acc[r][0] = ops.mul_add(float_lo, scales_0123, acc[r][0]);
+                            acc[r][1] = ops.mul_add(float_hi, scales_4567, acc[r][1]);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+
+            for r in 0..R {
+                let row_acc = ops.add(acc[r][0], acc[r][1]);
+                let mut row_acc = ops.sum(row_acc);
+
+                // Tail blocks, as in `VecDotMatrixQuant`.
+                if n_tail_blocks > 0 {
+                    let row_tail = &lhs_data[r][n_vblocks * vlen * 2..];
+                    let row_tail_blocks = row_tail.chunks_exact(elements_per_block);
+                    let col_tail_blocks = col_tail.chunks_exact(elements_per_block / 2);
+                    debug_assert_eq!(row_tail_blocks.len(), n_tail_blocks);
+                    let row_scales = lhs_scales[r];
+
+                    let mut tail_acc = 0.;
+                    for (i, (lhs_block, rhs_block)) in
+                        row_tail_blocks.zip(col_tail_blocks).enumerate()
+                    {
+                        let col_scale = col_scales[col_scales.len() - n_tail_blocks + i];
+                        let row_scale = row_scales[row_scales.len() - n_tail_blocks + i];
+                        let scale = col_scale * row_scale;
+
+                        let mut block_acc = 0.;
+                        for ([x_lo, x_hi], y) in lhs_block.as_chunks::<2>().0.iter().zip(rhs_block)
+                        {
+                            let y_lo = (y & 0x0F) as i32 - 8;
+                            let y_hi = (y >> 4) as i32 - 8;
+                            block_acc += (*x_lo as i32 * y_lo + *x_hi as i32 * y_hi) as f32 * scale;
+                        }
+                        tail_acc += block_acc;
+                    }
+                    row_acc += tail_acc;
+                }
+
+                out[r][col_idx].write(row_acc);
+            }
+        }
+    }
+}
+
+impl<'a, const R: usize> SimdInt8DotOp for RowsDotMatrixQuant<'a, R> {
+    type Output = ();
+
+    #[inline(always)]
+    fn eval<I: Int8DotIsa>(self, isa: I) {
+        let elements_per_vec = isa.isa().u8().len() * 2;
+        let scales_per_vblock = (elements_per_vec / self.rhs.elements_per_block()).max(1);
+
+        match scales_per_vblock {
+            1 => self.eval_impl::<I, 1>(isa),
+            2 => self.eval_impl::<I, 2>(isa),
+            4 => self.eval_impl::<I, 4>(isa),
+            8 => self.eval_impl::<I, 8>(isa),
+            _ => unreachable!("unsupported scales_per_vblock"),
+        }
+    }
+}
+
+/// Multiply a group of `R` quantized LHS rows by `rhs`, writing `out_rows`.
+fn gemm_quant_rows<const R: usize>(
+    out_rows: [&mut [MaybeUninit<f32>]; R],
+    lhs_rows: [&[i8]; R],
+    lhs_scales: [&[f32]; R],
+    rhs: BlockQuantizedMatrix<f32>,
+    col_block: usize,
+) {
+    let zero_sums: [Vec<i32>; R] = std::array::from_fn(|r| lhs_zero_point_sums(lhs_rows[r]));
+    let zero_sums: [&[i32]; R] = std::array::from_fn(|r| zero_sums[r].as_slice());
+
+    // Split each output row into column chunks and group the chunks with the
+    // same columns, so that chunks can be processed in parallel.
+    let n = rhs.cols();
+    let mut row_chunks = out_rows.map(|row| row.chunks_mut(col_block));
+    let tasks: Vec<_> = range_chunks(0..n, col_block)
+        .map(|col_range| {
+            let out: [&mut [MaybeUninit<f32>]; R] =
+                std::array::from_fn(|r| row_chunks[r].next().unwrap());
+            (col_range, out)
+        })
+        .collect();
+
+    tasks.into_par_iter().for_each(|(col_range, out)| {
+        let op = RowsDotMatrixQuant {
+            lhs_data: lhs_rows,
+            lhs_scales,
+            lhs_zero_sums: zero_sums,
+            rhs: rhs.slice(col_range),
+            out,
+        };
+        op.dispatch();
+    });
+}
+
 /// Matrix which is quantized into blocks along the K dimension.
 ///
 /// The data layout and supported bit/block sizes follow ONNX Runtime's MatMulNBits
@@ -950,6 +1245,98 @@ mod tests {
                 max_err <= threshold,
                 "max_err {max_err} exceeds {threshold}"
             );
+        }
+    }
+
+    /// With int8 compute, each row of a matrix product must be bit-identical
+    /// to the vector-matrix product of that row alone, and within the int8
+    /// tolerance of the f32 reference.
+    #[test]
+    fn test_block_quantized_gemm_int8_rows() {
+        let max_vblock_size = 128;
+        let gemm = BlockQuantizedGemm::new().with_compute(ComputeMode::Int8);
+        let mut rng = XorShiftRng::new(4321);
+
+        for block_size in BLOCK_SIZES {
+            // A main loop and, for small blocks, tail blocks.
+            let n_blocks = (max_vblock_size / block_size).max(1) * 2 + 1;
+            let k = n_blocks * block_size;
+            let n_cols = 37;
+
+            for (batch, m) in [(1, 2), (1, 3), (1, 4), (2, 5), (1, 8), (1, 13)] {
+                let lhs = NdTensor::<f32, 3>::rand([batch, m, k], &mut rng);
+                let rhs_data =
+                    NdTensor::<u8, 3>::rand([n_cols, n_blocks, block_size / 2], &mut rng);
+                let rhs_scales = NdTensor::<f32, 2>::rand([n_cols, n_blocks], &mut rng);
+                let bqm = BlockQuantizedMatrix::new(
+                    Contiguous::new(rhs_data.view()).unwrap(),
+                    Contiguous::new(rhs_scales.view()).unwrap(),
+                    4,
+                )
+                .unwrap();
+
+                let mut out = Vec::with_capacity(batch * m * n_cols);
+                out.spare_capacity_mut().fill(MaybeUninit::new(f32::NAN));
+                let result = gemm
+                    .batched_gemm_uninit(out.spare_capacity_mut(), lhs.view(), bqm)
+                    .unwrap();
+                let result = NdTensorView::from_data([batch, m, n_cols], &*result);
+
+                for b in 0..batch {
+                    for row in 0..m {
+                        let lhs_row = lhs.slice((b, row..row + 1)).to_tensor();
+                        let mut row_out = Vec::with_capacity(n_cols);
+                        let row_result = gemm
+                            .batched_gemm_uninit(
+                                row_out.spare_capacity_mut(),
+                                lhs_row.reshaped([1, 1, k]).view(),
+                                bqm,
+                            )
+                            .unwrap();
+                        let actual = result.slice((b, row)).to_vec();
+                        assert!(
+                            actual
+                                .iter()
+                                .zip(row_result.iter())
+                                .all(|(x, y)| x.to_bits() == y.to_bits()),
+                            "block {block_size} batch {b} row {row} of {m} differs from the one-row result"
+                        );
+                    }
+
+                    // Each LHS element is rounded by at most half a quantization
+                    // step of its block, so the error of each output is at most
+                    // the sum of that bound times |weight|, plus f32 rounding.
+                    let expected = reference_gemm_f32_with_block_quantized_rhs(
+                        lhs.slice(b),
+                        rhs_data.view(),
+                        rhs_scales.view(),
+                    );
+                    for row in 0..m {
+                        let lhs_row = lhs.slice((b, row));
+                        for col in 0..n_cols {
+                            let (mut bound, mut magnitude) = (0f32, 0f32);
+                            for blk in 0..n_blocks {
+                                let xs = lhs_row.slice(blk * block_size..(blk + 1) * block_size);
+                                let half_step = xs.iter().fold(0f32, |m, x| m.max(x.abs())) / 254.;
+                                let scale = rhs_scales[[col, blk]];
+                                for (i, &x) in xs.iter().enumerate() {
+                                    let byte = rhs_data[[col, blk, i / 2]];
+                                    let nibble = if i % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                                    let w = ((nibble as i32 - 8) as f32 * scale).abs();
+                                    bound += half_step * w;
+                                    magnitude += x.abs() * w;
+                                }
+                            }
+                            let bound = bound + 1e-4 * magnitude + 1e-4;
+                            let err = (result[[b, row, col]] - expected[[row, col]]).abs();
+                            assert!(
+                                err <= bound,
+                                "block {block_size} batch {b} row {row} col {col}: error {err} > bound {bound}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

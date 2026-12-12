@@ -2003,6 +2003,141 @@ fn bench_gemm_shapes() {
     }
 }
 
+/// Benchmark products of an f32 LHS and a 4-bit block-quantized RHS, as in
+/// `MatMulNBits`, for the shapes listed in a CSV file.
+///
+/// Environment variables as for [`bench_gemm_shapes`], except:
+///
+/// - `RTEN_BENCH_KERNEL`: `nbits-f32` for the f32 GEMM with a dequantizing
+///   packer (`MatMulNBits` with `accuracy_level = 0`, and before E3 also for
+///   matrices with `accuracy_level = 4`), or `nbits-int8` for int8 compute
+///   via `BlockQuantizedGemm` (including the per-call quantization of the LHS).
+/// - `RTEN_BENCH_BLOCK_SIZE` (default 32): elements per quantization block.
+/// - `RTEN_BENCH_SEED` (default 1234): seed of the random inputs.
+#[test]
+#[ignore]
+fn bench_nbits_shapes() {
+    use crate::{BlockQuantizedGemm, BlockQuantizedMatrix, ComputeMode, GemmUninitOptions};
+    use rten_tensor::Contiguous;
+
+    let shapes_path = std::env::var("RTEN_BENCH_SHAPES").expect("RTEN_BENCH_SHAPES not set");
+    let kernel = std::env::var("RTEN_BENCH_KERNEL").expect("RTEN_BENCH_KERNEL not set");
+    let env_usize = |name: &str, default: usize| {
+        std::env::var(name)
+            .ok()
+            .map(|v| v.parse::<usize>().unwrap())
+            .unwrap_or(default)
+    };
+    let reps = env_usize("RTEN_BENCH_REPS", 5);
+    let warmup = env_usize("RTEN_BENCH_WARMUP", 2);
+    let block_size = env_usize("RTEN_BENCH_BLOCK_SIZE", 32);
+    let int8 = match kernel.as_str() {
+        "nbits-int8" => true,
+        "nbits-f32" => false,
+        _ => panic!("RTEN_BENCH_KERNEL must be nbits-int8 or nbits-f32"),
+    };
+
+    let shapes: Vec<[usize; 4]> = std::fs::read_to_string(&shapes_path)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('m'))
+        .map(|line| {
+            let fields: Vec<usize> = line.split(',').map(|f| f.trim().parse().unwrap()).collect();
+            fields.try_into().expect("expected `m,k,n,count`")
+        })
+        .collect();
+
+    struct Inputs {
+        lhs: NdTensor<f32, 2>,
+        rhs_data: NdTensor<u8, 3>,
+        rhs_scales: NdTensor<f32, 2>,
+        out: Vec<f32>,
+    }
+
+    let mut rng = XorShiftRng::new(env_usize("RTEN_BENCH_SEED", 1234) as u64);
+    let mut inputs: Vec<Inputs> = shapes
+        .iter()
+        .map(|&[m, k, n, _count]| {
+            assert!(k.is_multiple_of(block_size));
+            Inputs {
+                lhs: NdTensor::rand([m, k], &mut rng),
+                rhs_data: NdTensor::rand([n, k / block_size, block_size / 2], &mut rng),
+                rhs_scales: NdTensor::rand([n, k / block_size], &mut rng),
+                out: Vec::with_capacity(m * n),
+            }
+        })
+        .collect();
+
+    let f32_gemm = GemmExecutor::<f32>::default();
+    let int8_gemm = BlockQuantizedGemm::new().with_compute(ComputeMode::Int8);
+    assert!(!int8 || BlockQuantizedGemm::is_compute_optimized(ComputeMode::Int8));
+
+    println!(
+        "bench_nbits_shapes kernel {} f32 kernel {} block {} seed {} shapes {} reps {} warmup {} threads {}",
+        kernel,
+        f32_gemm.kernel_name(),
+        block_size,
+        env_usize("RTEN_BENCH_SEED", 1234),
+        shapes.len(),
+        reps,
+        warmup,
+        rayon::current_num_threads()
+    );
+
+    let mut shape_times: Vec<Vec<f64>> = vec![Vec::new(); shapes.len()];
+    for rep in 0..warmup + reps {
+        let mut total = 0.;
+        for (i, (input, shape)) in inputs.iter_mut().zip(&shapes).enumerate() {
+            let [m, k, _n, count] = *shape;
+            let start = Instant::now();
+            for _ in 0..count {
+                let bqm = BlockQuantizedMatrix::new(
+                    Contiguous::new(input.rhs_data.view()).unwrap(),
+                    Contiguous::new(input.rhs_scales.view()).unwrap(),
+                    4,
+                )
+                .unwrap();
+                if int8 {
+                    int8_gemm
+                        .batched_gemm_uninit(
+                            input.out.spare_capacity_mut(),
+                            input.lhs.reshaped([1, m, k]).view(),
+                            bqm,
+                        )
+                        .unwrap();
+                } else {
+                    f32_gemm
+                        .gemm_uninit(
+                            input.out.spare_capacity_mut(),
+                            GemmInputA::Unpacked(input.lhs.view()),
+                            GemmInputB::BlockQuantized(bqm),
+                            GemmUninitOptions::default(),
+                        )
+                        .unwrap();
+                }
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            total += ms;
+            if rep >= warmup {
+                shape_times[i].push(ms);
+            }
+        }
+        if rep >= warmup {
+            println!("rep {} total_ms {:.4}", rep - warmup, total);
+        }
+    }
+
+    for (shape, times) in shapes.iter().zip(&mut shape_times) {
+        times.sort_by(|a, b| a.total_cmp(b));
+        let median = times[times.len() / 2];
+        println!(
+            "shape m {} k {} n {} count {} median_ms {:.4}",
+            shape[0], shape[1], shape[2], shape[3], median
+        );
+    }
+}
+
 #[test]
 #[ignore]
 fn bench_gemm_size_range() {

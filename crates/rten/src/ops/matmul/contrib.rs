@@ -18,6 +18,15 @@ use crate::operator::{
 };
 use crate::value::{DataType, ValueType};
 
+/// Largest number of LHS rows for which `MatMulNBits` with int8 accuracy uses
+/// int8 compute. The int8 path processes rows in groups of up to four and costs
+/// about the same per row at any size, while the f32 GEMM reuses its
+/// dequantized weights across rows, so beyond a few rows f32 is faster. Measured
+/// on an Intel i5-12500H (AVX2 `vpmaddubsw` against AVX2 FMA, LLM projection
+/// shapes, block size 32): int8 / f32 time 0.60 at 8 rows, 0.93 at 16, 1.01 at
+/// 20 and 1.24 at 32.
+const INT8_MATRIX_MAX_ROWS: usize = 16;
+
 fn matmul_nbits(
     pool: &BufferPool,
     lhs: TensorView<f32>,
@@ -65,11 +74,15 @@ fn matmul_nbits(
         ));
     }
 
-    // For vector-matrix products use an optimized implementation. Otherwise use
-    // the standard GEMM implementation which handles block-quantized inputs via
-    // a custom packing function, but otherwise uses the same logic as for
-    // regular matmuls.
-    if rows == 1 {
+    // For vector-matrix products, and for matrix products with few rows and
+    // int8 compute where the platform has an optimized int8 dot product, use
+    // the block quantized implementation. Otherwise use the standard GEMM
+    // implementation which handles block-quantized inputs via a custom packing
+    // function, but otherwise uses the same logic as for regular matmuls.
+    let int8_matrix = accuracy == AccuracyLevel::Int8
+        && rows <= INT8_MATRIX_MAX_ROWS
+        && BlockQuantizedGemm::is_compute_optimized(ComputeMode::Int8);
+    if rows == 1 || int8_matrix {
         let compute = match accuracy {
             AccuracyLevel::Int8 => ComputeMode::Int8,
             AccuracyLevel::Float => ComputeMode::Float,
@@ -209,7 +222,7 @@ mod tests {
     use rten_tensor::{NdTensor, NdTensorView, Tensor, TensorView};
     use rten_testing::TestCases;
 
-    use super::{AccuracyLevel, MatMulNBits};
+    use super::{AccuracyLevel, INT8_MATRIX_MAX_ROWS, MatMulNBits};
     use crate::operator::{OpError, OperatorExt};
 
     fn reference_matmul_nbits(
@@ -279,9 +292,9 @@ mod tests {
                 batch_dims: [2].into(),
                 m: 4,
                 accuracy_level: AccuracyLevel::Int8,
-                // MatMulNBits currently falls back to float compute for
-                // matrix-matrix products, so no tolerance is required.
-                tolerance: None,
+                // Matrix-matrix products use int8 compute where the platform
+                // has an optimized int8 dot product, and f32 otherwise.
+                tolerance: Some(0.1),
             },
             // Matrix-matrix product with 2 batch dims.
             Case {
@@ -355,6 +368,83 @@ mod tests {
                 expect_equal(&result, &expected).unwrap();
             }
         });
+    }
+
+    /// With int8 compute, each row of a matrix-matrix product must equal the
+    /// vector-matrix product of that row alone, which uses int8 compute.
+    #[test]
+    fn test_matmul_nbits_int8_matrix_matches_rows() {
+        if !rten_gemm::BlockQuantizedGemm::is_compute_optimized(rten_gemm::ComputeMode::Int8) {
+            // Matrices use f32 compute here; nothing to compare.
+            return;
+        }
+
+        let mut rng = XorShiftRng::new(5678);
+        let block_size = 32;
+        let k = block_size * 5;
+        let n = 37;
+        let n_bits = 4;
+        let op = MatMulNBits {
+            bits: n_bits,
+            block_size,
+            accuracy_level: AccuracyLevel::Int8,
+        };
+
+        let f32_op = MatMulNBits {
+            bits: n_bits,
+            block_size,
+            accuracy_level: AccuracyLevel::Float,
+        };
+
+        // Above the threshold, int8 accuracy uses the f32 path.
+        for (batch, m) in [(1, INT8_MATRIX_MAX_ROWS + 1), (2, 40)] {
+            let lhs = NdTensor::<f32, 3>::rand([batch, m, k], &mut rng);
+            let rhs = NdTensor::<u8, 3>::rand([n, k / block_size, block_size / 2], &mut rng);
+            let scales = NdTensor::<f32, 2>::rand([n, k / block_size], &mut rng);
+            let result: Tensor<f32> = op
+                .run_simple((lhs.as_dyn(), rhs.view(), scales.view()))
+                .unwrap();
+            let expected: Tensor<f32> = f32_op
+                .run_simple((lhs.as_dyn(), rhs.view(), scales.view()))
+                .unwrap();
+            assert_eq!(result.shape(), expected.shape());
+            assert!(
+                result
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits()),
+                "m {m}: int8 accuracy above the threshold differs from the f32 path"
+            );
+        }
+
+        for (batch, m) in [(1, 2), (1, 5), (2, 7), (1, 13), (1, INT8_MATRIX_MAX_ROWS)] {
+            let lhs = NdTensor::<f32, 3>::rand([batch, m, k], &mut rng);
+            let rhs = NdTensor::<u8, 3>::rand([n, k / block_size, block_size / 2], &mut rng);
+            let scales = NdTensor::<f32, 2>::rand([n, k / block_size], &mut rng);
+
+            let result: Tensor<f32> = op
+                .run_simple((lhs.as_dyn(), rhs.view(), scales.view()))
+                .unwrap();
+            assert_eq!(result.shape(), [batch, m, n]);
+
+            for b in 0..batch {
+                for row in 0..m {
+                    let lhs_row = lhs.slice((b, row..row + 1)).to_tensor();
+                    let row_result: Tensor<f32> = op
+                        .run_simple((lhs_row.as_dyn(), rhs.view(), scales.view()))
+                        .unwrap();
+                    let actual = result.slice((b, row)).to_vec();
+                    let expected = row_result.to_vec();
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(&expected)
+                            .all(|(x, y)| x.to_bits() == y.to_bits()),
+                        "batch {b} row {row} of {m}: {actual:?} != {expected:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
