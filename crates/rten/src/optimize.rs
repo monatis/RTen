@@ -32,7 +32,7 @@ use fusions::{
     LayerNormalizationFusion, MatMulAddFusion, MatMulIntegerToFloatFusion, MatMulScaleFusion,
     PatternFusion, RMSNormalizationFusion, ReciprocalFusion, ReduceMeanAxesFusion,
     RepeatInterleaveFusion, SafeSoftmaxFusion, ShapeSliceToConstant, SiluFusion, SwishFusion,
-    TransposeFusion,
+    SwooshFusion, TransposeFusion,
 };
 
 /// Errors that occur while applying graph optimizations.
@@ -679,6 +679,7 @@ impl GraphOptimizer {
         // Activation fusions
         fusions.push(SiluFusion {}.into_visitor());
         fusions.push(SwishFusion {}.into_visitor());
+        fusions.push(SwooshFusion {}.into_visitor());
         fusions.push(GeluFusion {}.into_visitor());
         fusions.push(ApproxGeluFusion {}.into_visitor());
 

@@ -702,6 +702,30 @@ impl GetKernel<f32> for Swish {
     }
 }
 
+/// Swoosh activation, `softplus(x - offset) - alpha * x - bias`.
+///
+/// Not an ONNX operator. Zipformer speech encoders use two variants, SwooshL
+/// and SwooshR, which their ONNX exports express as chains of elementwise
+/// operators. Graph optimization fuses those chains into this operator.
+#[derive(Debug)]
+pub struct Swoosh {
+    pub offset: f32,
+    pub alpha: f32,
+    pub bias: f32,
+}
+
+impl_operator!(Swoosh, [FloatTensor]);
+
+impl GetKernel<f32> for Swoosh {
+    fn get_kernel(&self) -> impl UnaryKernel<f32> + Send + Sync {
+        SimdKernel(vecmath::Swoosh {
+            offset: self.offset,
+            alpha: self.alpha,
+            bias: self.bias,
+        })
+    }
+}
+
 declare_operator!(Sin);
 impl_operator!(Sin, [FloatTensor]);
 impl_get_kernel!(Sin, f32, SimdKernel(vecmath::Sin::new()));
@@ -778,8 +802,8 @@ mod tests {
     use super::{
         Abs, Acos, Acosh, Asin, Asinh, Atan, Atanh, Cos, Cosh, Elu, Exp, Gelu, IsInf, IsNaN, Log,
         Neg, Not, PRelu, Reciprocal, Relu, Sigmoid, Sign, Silu, Sin, Sinh, Softplus, Softsign,
-        Sqrt, Swish, Tan, Tanh, ceil, clip, clip_in_place, erf, floor, hard_sigmoid, hard_swish,
-        leaky_relu, round,
+        Sqrt, Swish, Swoosh, Tan, Tanh, ceil, clip, clip_in_place, erf, floor, hard_sigmoid,
+        hard_swish, leaky_relu, round,
     };
     use crate::buffer_pool::BufferPool;
     use crate::operator::{OpError, Operator, OperatorExt};
@@ -1213,6 +1237,16 @@ mod tests {
     );
     test_unary_op!(test_swish, Swish { alpha: 0.5 }, |x: &f32| x
         * reference_sigmoid(0.5 * *x));
+    test_unary_op!(
+        test_swoosh,
+        Swoosh {
+            offset: 4.,
+            alpha: 0.08,
+            bias: 0.035
+        },
+        |x: &f32| reference_softplus(*x - 4.) - 0.08 * *x - 0.035,
+        Tensor::from([-200., -20., -5., -1., 0., 0.5, 1., 3.9, 4., 4.1, 20., 200.])
+    );
     test_unary_op!(test_tan, Tan {}, |x: &f32| x.tan());
     test_unary_op!(test_tanh, Tanh {}, |x: &f32| x.tanh());
 }

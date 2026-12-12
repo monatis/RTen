@@ -293,13 +293,50 @@ impl SimdUnaryOp<f32> for Softplus {
     }
 }
 
+/// Computes the Swoosh activation, `softplus(x - offset) - alpha * x - bias`.
+///
+/// Zipformer ("Zipformer: A faster and better encoder for automatic speech
+/// recognition", Yao et al., 2023) uses SwooshL (`offset = 4`, `alpha = 0.08`,
+/// `bias = 0.035`) and SwooshR (`offset = 1`, `alpha = 0.08`,
+/// `bias = 0.313261687`). The softplus term is evaluated as in [`Softplus`],
+/// except that it is never below `exp(-80)` (about 1.8e-35), which keeps the
+/// computation free of subnormal numbers.
+pub struct Swoosh {
+    pub offset: f32,
+    pub alpha: f32,
+    pub bias: f32,
+}
+
+impl SimdUnaryOp<f32> for Swoosh {
+    #[inline(always)]
+    fn eval<I: Isa>(&self, isa: I, x: I::F32) -> I::F32 {
+        let ops = isa.f32();
+        let s = ops.sub(x, ops.splat(self.offset));
+
+        // `softplus(s) = max(s, 0) + ln(1 + exp(-|s|))`, as in `Softplus`,
+        // except that `-|s|` is clamped at -80. Below that, `exp` and the sum
+        // produce subnormal numbers, which are very slow on x86, while the
+        // clamped term (`exp(-80)`, about 1.8e-35) is far below the rounding
+        // error of the result.
+        let neg_abs_s = ops.max(ops.neg(ops.abs(s)), ops.splat(-80.));
+        let softplus = ops.add(
+            ops.max(s, ops.zero()),
+            ln_1p_finite(isa, Exp::apply(isa, neg_abs_s)),
+        );
+
+        // Same order of operations as `(softplus - alpha * x) - bias`.
+        let y = ops.sub(softplus, ops.mul(ops.splat(self.alpha), x));
+        ops.sub(y, ops.splat(self.bias))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rten_simd::SimdUnaryOp;
 
     use super::{EXP_LOWER_CUTOFF, ReducedRangeExp};
     use crate::testing::{AllF32s, Tolerance, UnaryOpTester, arange, benchmark_op};
-    use crate::{Elu, Exp, Sigmoid, Silu, Softplus, Swish};
+    use crate::{Elu, Exp, Sigmoid, Silu, Softplus, Swish, Swoosh};
 
     // Maximum error of `Exp` compared to Rust standard library implementation.
     const MAX_EXP_ERROR_ULPS: f32 = 1.0;
@@ -432,6 +469,58 @@ mod tests {
         test.run();
     }
 
+    /// Parameters `(offset, alpha, bias)` of Zipformer's SwooshL and SwooshR.
+    const SWOOSH_PARAMS: [(f32, f32, f32); 2] = [(4., 0.08, 0.035), (1., 0.08, 0.313_261_7)];
+
+    /// Distance from `x` to the next larger float in magnitude.
+    fn ulp(x: f32) -> f32 {
+        let x = x.abs();
+        f32::from_bits(x.to_bits() + 1) - x
+    }
+
+    #[test]
+    fn test_swoosh() {
+        for (offset, alpha, bias) in SWOOSH_PARAMS {
+            let op = Swoosh {
+                offset,
+                alpha,
+                bias,
+            };
+            let xs: Vec<f32> = arange(-200., 200., 0.001).collect();
+            let mut ys = xs.clone();
+            op.map_mut(&mut ys);
+
+            for (&x, &y) in xs.iter().zip(&ys) {
+                // Reference in f64 from the same f32 input.
+                let s = x as f64 - offset as f64;
+                let softplus = s.max(0.) + (-s.abs()).exp().ln_1p();
+                let alpha_x = alpha as f64 * x as f64;
+                let expected = softplus - alpha_x - bias as f64;
+
+                // Error bound: 8 ULPs of the largest term.
+                let largest = [s.abs(), softplus, alpha_x.abs(), bias as f64]
+                    .into_iter()
+                    .fold(0f64, f64::max) as f32;
+                let bound = 8. * ulp(largest);
+                let err = (y as f64 - expected).abs();
+                assert!(
+                    err <= bound as f64,
+                    "swoosh({x}) offset {offset}: {y} != {expected} (error {err}, bound {bound})"
+                );
+            }
+
+            // Special values follow the unfused graph: softplus(-inf) is 0, and
+            // softplus(inf) - alpha * inf is inf - inf.
+            let mut special = [0., f32::NEG_INFINITY, f32::INFINITY, f32::NAN];
+            op.map_mut(&mut special);
+            let s0 = (-offset as f64).max(0.) + (-(offset as f64).abs()).exp().ln_1p();
+            assert!((special[0] as f64 - (s0 - bias as f64)).abs() <= 8. * ulp(1.) as f64);
+            assert_eq!(special[1], f32::INFINITY);
+            assert!(special[2].is_nan());
+            assert!(special[3].is_nan());
+        }
+    }
+
     #[test]
     fn test_softplus() {
         let test = UnaryOpTester {
@@ -530,6 +619,48 @@ mod tests {
                 Softplus {}.map(xs, ys);
             },
         );
+    }
+
+    /// Time `Swoosh`, `Softplus` and `Exp` per element on 1M inputs drawn
+    /// from several ranges, in place, including the range where `exp(-|s|)`
+    /// is subnormal.
+    #[test]
+    #[ignore]
+    fn bench_swoosh_ranges() {
+        use std::iter::repeat_with;
+        use std::time::Instant;
+
+        let swoosh = Swoosh {
+            offset: 4.,
+            alpha: 0.08,
+            bias: 0.035,
+        };
+        let iters = 50;
+        for (min, max) in [(-10f32, 10f32), (-30., 5.), (-120., -80.), (80., 120.)] {
+            let input: Vec<f32> = repeat_with(|| min + (max - min) * fastrand::f32())
+                .take(1_000_000)
+                .collect();
+            let mut buf = input.clone();
+            let mut time = |f: &dyn Fn(&mut [f32])| {
+                let start = Instant::now();
+                for _ in 0..iters {
+                    buf.copy_from_slice(&input);
+                    f(&mut buf);
+                }
+                start.elapsed().as_secs_f64() * 1e9 / (iters * input.len()) as f64
+            };
+            let copy_ns = time(&|_| {});
+            let swoosh_ns = time(&|xs| swoosh.map_mut(xs));
+            let softplus_ns = time(&|xs| Softplus {}.map_mut(xs));
+            let exp_ns = time(&|xs| Exp {}.map_mut(xs));
+            println!(
+                "range [{min}, {max}]: ns per element (copy subtracted): swoosh {:.3} softplus {:.3} exp {:.3} (copy {:.3})",
+                swoosh_ns - copy_ns,
+                softplus_ns - copy_ns,
+                exp_ns - copy_ns,
+                copy_ns
+            );
+        }
     }
 
     #[test]

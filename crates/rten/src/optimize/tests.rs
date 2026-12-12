@@ -420,6 +420,165 @@ fn test_fuse_swish() {
     assert_eq!(swish_op.alpha, 1.7);
 }
 
+/// Build Zipformer's Swoosh activation, `softplus(x - offset) - alpha * x -
+/// bias`, node for node as its ONNX exports do.
+///
+/// `guarded` selects the form `Where(Equal(l, inf), s, l)` with
+/// `l = Log(Exp(s) + 1)`, otherwise `Max(0, s) + Log(1 + Exp(Neg(Abs(0 - s))))`,
+/// where `s = x - offset`. Also returns the `Log` expression.
+fn swoosh_expr(x: Expr, offset: f32, alpha: f32, bias: f32, guarded: bool) -> (Expr, Expr) {
+    use crate::ops::{Abs, Equal, Exp, Log, Max};
+
+    let s = x.clone() - offset;
+    let (softplus, log) = if guarded {
+        let log = (s.unary(Exp {}) + 1.0f32).unary(Log {});
+        let softplus = log
+            .binary(Equal {}, Expr::constant(f32::INFINITY))
+            .where_(s.clone(), log.clone());
+        (softplus, log)
+    } else {
+        let exp = (Expr::constant(0.0f32) - s.clone())
+            .unary(Abs {})
+            .unary(Neg {})
+            .unary(Exp {});
+        let log = (Expr::constant(1.0f32) + exp).unary(Log {});
+        let softplus = Expr::constant(0.0f32).binary(Max {}, s.clone()) + log.clone();
+        (softplus, log)
+    };
+    ((softplus - x * alpha) - bias, log)
+}
+
+/// Run a graph with one input and return its first output.
+fn run_single_input(graph: &Graph, input: &Tensor<f32>) -> Tensor<f32> {
+    use rten_tensor::AsView;
+
+    let input_id = graph.input_ids()[0];
+    let output_id = graph.output_ids()[0];
+    graph
+        .run(
+            vec![(input_id, input.view().into())],
+            &[output_id],
+            None,
+            None,
+        )
+        .unwrap()
+        .remove(0)
+        .into_tensor::<f32>()
+        .unwrap()
+}
+
+#[test]
+fn test_fuse_swoosh() {
+    use crate::ops::Swoosh;
+    use rten_tensor::test_util::expect_equal_with_tolerance;
+
+    // Inputs over [-200, 200], including the region where `exp(s)` overflows.
+    let input = Tensor::from_data(
+        &[40_001],
+        (0..=40_000)
+            .map(|i| -200. + i as f32 * 0.01)
+            .collect::<Vec<_>>(),
+    );
+
+    for guarded in [false, true] {
+        for (offset, alpha, bias) in [(4., 0.08, 0.035), (1., 0.08, 0.313_261_7)] {
+            let build = || {
+                let (y, _) = swoosh_expr(Expr::value("x"), offset, alpha, bias, guarded);
+                y.build_graph(["x"])
+            };
+            let unfused = build();
+            let fused = optimize_graph(build()).unwrap();
+
+            let op_names: Vec<&str> = fused
+                .iter()
+                .filter_map(|(_, node)| node.as_operator())
+                .map(|op| op.operator().name())
+                .collect();
+            assert_eq!(op_names, ["Swoosh"], "guarded {guarded}");
+
+            let (_, op) = fused.get_source_node(fused.output_ids()[0]).unwrap();
+            let swoosh = op.operator().downcast_ref::<Swoosh>().unwrap();
+            assert_eq!(
+                (swoosh.offset, swoosh.alpha, swoosh.bias),
+                (offset, alpha, bias)
+            );
+
+            let expected = run_single_input(&unfused, &input);
+            let actual = run_single_input(&fused, &input);
+            expect_equal_with_tolerance(&actual, &expected, 1e-5, 1e-5).unwrap();
+        }
+    }
+}
+
+#[test]
+fn test_fuse_swoosh_not_applied() {
+    let has_swoosh = |graph: &Graph| {
+        graph
+            .iter()
+            .filter_map(|(_, node)| node.as_operator())
+            .any(|op| op.operator().name() == "Swoosh")
+    };
+
+    for guarded in [false, true] {
+        // An intermediate value is also a graph output.
+        let x = Expr::value("x");
+        let (y, log) = swoosh_expr(x.clone(), 4., 0.08, 0.035, guarded);
+        let graph = optimize_graph(Expr::make_graph([x], [y, log])).unwrap();
+        assert!(
+            !has_swoosh(&graph),
+            "reused intermediate, guarded {guarded}"
+        );
+
+        // The `Mul` uses a different value from the `Sub`.
+        let x = Expr::value("x");
+        let z = Expr::value("z");
+        let mixed = {
+            use crate::ops::{Abs, Equal, Exp, Log, Max};
+            let s = x.clone() - 4.0f32;
+            let softplus = if guarded {
+                let log = (s.unary(Exp {}) + 1.0f32).unary(Log {});
+                log.binary(Equal {}, Expr::constant(f32::INFINITY))
+                    .where_(s.clone(), log)
+            } else {
+                let exp = (Expr::constant(0.0f32) - s.clone())
+                    .unary(Abs {})
+                    .unary(Neg {})
+                    .unary(Exp {});
+                Expr::constant(0.0f32).binary(Max {}, s.clone())
+                    + (Expr::constant(1.0f32) + exp).unary(Log {})
+            };
+            (softplus - z.clone() * 0.08f32) - 0.035f32
+        };
+        let graph = optimize_graph(Expr::make_graph([x, z], [mixed])).unwrap();
+        assert!(
+            !has_swoosh(&graph),
+            "different Mul input, guarded {guarded}"
+        );
+
+        // The offset is a one-element vector rather than a scalar.
+        let x = Expr::value("x");
+        let y = {
+            use crate::ops::{Abs, Equal, Exp, Log, Max};
+            let s = x.clone() - Tensor::from([4.0f32]);
+            let softplus = if guarded {
+                let log = (s.unary(Exp {}) + 1.0f32).unary(Log {});
+                log.binary(Equal {}, Expr::constant(f32::INFINITY))
+                    .where_(s.clone(), log.clone())
+            } else {
+                let exp = (Expr::constant(0.0f32) - s.clone())
+                    .unary(Abs {})
+                    .unary(Neg {})
+                    .unary(Exp {});
+                Expr::constant(0.0f32).binary(Max {}, s.clone())
+                    + (Expr::constant(1.0f32) + exp).unary(Log {})
+            };
+            (softplus - x.clone() * 0.08f32) - 0.035f32
+        };
+        let graph = optimize_graph(y.build_graph(["x"])).unwrap();
+        assert!(!has_swoosh(&graph), "vector offset, guarded {guarded}");
+    }
+}
+
 #[test]
 fn test_fuse_matmul_add() {
     let graph = {

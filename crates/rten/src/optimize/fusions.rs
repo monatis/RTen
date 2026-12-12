@@ -17,7 +17,7 @@ use crate::ops::{
     AddSoftmax, BatchNormalization, Cast, ComputeShape, Conv, ConvInteger, ConvIntegerToFloat,
     FusedMatMul, Gelu, GroupedQueryAttentionMatMul, LayerNormalization, MatMulIntegerToFloat,
     RMSNormalization, Reciprocal, ReduceMean, RepeatInterleave, Shape, Silu, Softmax, Swish,
-    SymbolInfo, Transpose,
+    Swoosh, SymbolInfo, Transpose,
 };
 use crate::optimize::pattern_matcher::{Match, Pattern};
 use crate::value::ValueType;
@@ -613,6 +613,79 @@ impl PatternFusion for SwishFusion {
             .get_scalar(alpha_input)
             .ok_or(FusionError::CheckFailed("alpha not a scalar"))?;
         Ok(Swish { alpha })
+    }
+}
+
+/// Fuse the Swoosh activations of Zipformer models,
+/// `softplus(x - offset) - alpha * x - bias`, into [`Swoosh`].
+///
+/// Zipformer's ONNX exports compute the softplus term in one of two ways:
+///
+/// - as `logaddexp(0, s)`: `Max(0, s) + Log(1 + Exp(Neg(Abs(0 - s))))`
+/// - as `log(1 + exp(s))` guarded against overflow:
+///   `Where(Equal(l, inf), s, l)` with `l = Log(Exp(s) + 1)`
+///
+/// where `s = x - offset`.
+pub struct SwooshFusion {}
+
+impl PatternFusion for SwooshFusion {
+    type Operator = Swoosh;
+
+    fn name(&self) -> &str {
+        "SwooshFusion"
+    }
+
+    fn pattern(&self) -> Pattern {
+        let x = Pattern::symbol("x");
+        let s = x.clone() - Pattern::const_symbol("offset");
+
+        // `Max` is not marked as commutative, so match both operand orders.
+        let max_0_s = Pattern::any_of(vec![
+            Pattern::binary_op("Max", Pattern::exact_constant(0.), s.clone()),
+            Pattern::binary_op("Max", s.clone(), Pattern::exact_constant(0.)),
+        ]);
+        let abs_s = Pattern::unary_op("Abs", Pattern::exact_constant(0.) - s.clone());
+        let logaddexp = max_0_s + Pattern::unary_op("Log", 1.0 + Pattern::unary_op("Exp", -abs_s));
+
+        let log_sum = Pattern::unary_op("Log", Pattern::unary_op("Exp", s.clone()) + 1.0);
+        let guarded = Pattern::operator(
+            "Where",
+            [
+                // Constant patterns cannot match infinity (`inf - inf` is
+                // NaN), so the constant is checked in `maybe_fuse`.
+                Pattern::binary_op("Equal", log_sum.clone(), Pattern::const_symbol("inf")),
+                s,
+                log_sum,
+            ],
+        );
+
+        let softplus = Pattern::any_of(vec![logaddexp, guarded]);
+        softplus - Pattern::const_symbol("alpha") * x - Pattern::const_symbol("bias")
+    }
+
+    fn inputs(&self) -> &[&str] {
+        &["x"]
+    }
+
+    fn maybe_fuse(&self, pat_match: &Match, g: &Graph) -> Result<Swoosh, FusionError> {
+        let scalar = |name| {
+            let id = pat_match.node_id(name).expect("missing symbol");
+            // A one-element tensor of higher rank would change the output
+            // shape of a rank-0 input, so require rank 0.
+            if g.get_rank(id) != Some(0) {
+                return Err(FusionError::CheckFailed("constant is not a scalar"));
+            }
+            g.get_scalar(id)
+                .ok_or(FusionError::CheckFailed("constant is not a scalar"))
+        };
+        if pat_match.node_id("inf").is_some() && scalar("inf")? != f32::INFINITY {
+            return Err(FusionError::CheckFailed("overflow guard is not `== inf`"));
+        }
+        Ok(Swoosh {
+            offset: scalar("offset")?,
+            alpha: scalar("alpha")?,
+            bias: scalar("bias")?,
+        })
     }
 }
 
