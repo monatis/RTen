@@ -199,6 +199,8 @@ pub type ModelLoadError = LoadError;
 
 /// Additional documentation on various topics.
 pub mod docs {
-    #[doc = include_str!("../docs/security.md")]
+    // `crates/rten/docs` is a symlink, which checkouts without symlinks (such as Windows with
+    // `core.symlinks = false`) write as a file: read the page only when rustdoc runs.
+    #[cfg_attr(doc, doc = include_str!("../docs/security.md"))]
     pub mod security {}
 }
