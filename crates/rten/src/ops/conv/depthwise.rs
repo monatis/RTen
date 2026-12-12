@@ -3,6 +3,8 @@ use std::ops::Range;
 
 use rayon::prelude::*;
 use rten_base::unroll::unroll_loop;
+use rten_simd::ops::{BitOps, NumOps};
+use rten_simd::{Isa, SimdOp};
 use rten_tensor::prelude::*;
 use rten_tensor::{AssumeInit, NdTensor, NdTensorView, NdTensorViewMut};
 use smallvec::SmallVec;
@@ -82,6 +84,42 @@ trait DepthwiseConvKernel<X, W, Y> {
         input_zero: X,
         kernel_zero: W,
     );
+
+    /// Compute `out_h` output rows of one channel.
+    ///
+    /// Row `y` is `out_chan[y * out_row_stride..][..out_row_len]`. The default
+    /// implementation calls [`compute_row`](Self::compute_row) for each row.
+    fn compute_channel(
+        &self,
+        params: &ConvParams,
+        out_chan: &mut [MaybeUninit<Y>],
+        out_row_stride: usize,
+        out_row_len: usize,
+        out_h: usize,
+        out_init: Y,
+        image_chan: &[X],
+        kernel_chan: NdTensorView<W, 2>,
+        input_zero: X,
+        kernel_zero: W,
+    ) where
+        X: Copy,
+        W: Copy,
+        Y: Copy,
+    {
+        for out_y in 0..out_h {
+            let out_row = &mut out_chan[out_y * out_row_stride..][..out_row_len];
+            self.compute_row(
+                params,
+                out_row,
+                out_y,
+                out_init,
+                image_chan,
+                kernel_chan,
+                input_zero,
+                kernel_zero,
+            );
+        }
+    }
 }
 
 struct GenericDepthwiseConvKernel {}
@@ -129,6 +167,204 @@ impl DepthwiseConvKernel<f32, f32, f32> for GenericDepthwiseConvKernel {
                             *src.get_unchecked(i * params.stride_w) * scale;
                     }
                 });
+            }
+        }
+    }
+}
+
+/// Depthwise convolution kernel for f32 which vectorizes rows with a
+/// horizontal stride of one, and falls back to [`GenericDepthwiseConvKernel`]
+/// otherwise.
+///
+/// Each output element is computed with the same operations in the same order
+/// as the generic kernel (the initial value, then `out += in * weight` for each
+/// kernel row and column, with a separate multiply and add), so the results are
+/// identical.
+struct SimdDepthwiseConvKernel {}
+
+impl DepthwiseConvKernel<f32, f32, f32> for SimdDepthwiseConvKernel {
+    fn compute_row(
+        &self,
+        params: &ConvParams,
+        out_row: &mut [MaybeUninit<f32>],
+        out_y: usize,
+        out_init: f32,
+        image_chan: &[f32],
+        kernel_chan: NdTensorView<f32, 2>,
+        input_zero: f32,
+        kernel_zero: f32,
+    ) {
+        let out_row_len = out_row.len();
+        self.compute_channel_rows(
+            params,
+            out_row,
+            out_row_len,
+            out_row_len,
+            out_y..out_y + 1,
+            out_init,
+            image_chan,
+            kernel_chan,
+            input_zero,
+            kernel_zero,
+        );
+    }
+
+    fn compute_channel(
+        &self,
+        params: &ConvParams,
+        out_chan: &mut [MaybeUninit<f32>],
+        out_row_stride: usize,
+        out_row_len: usize,
+        out_h: usize,
+        out_init: f32,
+        image_chan: &[f32],
+        kernel_chan: NdTensorView<f32, 2>,
+        input_zero: f32,
+        kernel_zero: f32,
+    ) {
+        self.compute_channel_rows(
+            params,
+            out_chan,
+            out_row_stride,
+            out_row_len,
+            0..out_h,
+            out_init,
+            image_chan,
+            kernel_chan,
+            input_zero,
+            kernel_zero,
+        );
+    }
+}
+
+impl SimdDepthwiseConvKernel {
+    /// Compute output rows `rows` of one channel. Row `y` is written to
+    /// `out[(y - rows.start) * out_row_stride..][..out_row_len]`.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_channel_rows(
+        &self,
+        params: &ConvParams,
+        out: &mut [MaybeUninit<f32>],
+        out_row_stride: usize,
+        out_row_len: usize,
+        rows: Range<usize>,
+        out_init: f32,
+        image_chan: &[f32],
+        kernel_chan: NdTensorView<f32, 2>,
+        input_zero: f32,
+        kernel_zero: f32,
+    ) {
+        if params.stride_w != 1 {
+            let generic = GenericDepthwiseConvKernel {};
+            for (i, out_y) in rows.enumerate() {
+                let out_row = &mut out[i * out_row_stride..][..out_row_len];
+                generic.compute_row(
+                    params,
+                    out_row,
+                    out_y,
+                    out_init,
+                    image_chan,
+                    kernel_chan,
+                    input_zero,
+                    kernel_zero,
+                );
+            }
+            return;
+        }
+
+        DepthwiseRowsF32 {
+            params,
+            out,
+            out_row_stride,
+            out_row_len,
+            rows,
+            out_init,
+            image_chan,
+            kernel_chan,
+        }
+        .dispatch();
+    }
+}
+
+/// Vectorized computation of depthwise convolution rows with a horizontal
+/// stride of one. See [`SimdDepthwiseConvKernel`].
+struct DepthwiseRowsF32<'a, 'p> {
+    params: &'a ConvParams<'p>,
+    out: &'a mut [MaybeUninit<f32>],
+    out_row_stride: usize,
+    out_row_len: usize,
+    rows: Range<usize>,
+    out_init: f32,
+    image_chan: &'a [f32],
+    kernel_chan: NdTensorView<'a, f32, 2>,
+}
+
+impl SimdOp for DepthwiseRowsF32<'_, '_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn eval<I: Isa>(self, isa: I) {
+        let ops = isa.f32();
+        let n_lanes = ops.len();
+        let params = self.params;
+        let kernel_view = self.kernel_chan.weakly_checked_view();
+        debug_assert_eq!(params.stride_w, 1);
+
+        for (i, out_y) in self.rows.enumerate() {
+            let out_row = &mut self.out[i * self.out_row_stride..][..self.out_row_len];
+
+            // Initialize output row.
+            for x in out_row.iter_mut() {
+                x.write(self.out_init);
+            }
+            let out_row: &mut [f32] = unsafe { out_row.assume_init() };
+
+            for k_y in 0..params.kernel_h {
+                let in_y = out_y * params.stride_h + k_y * params.dilation_y;
+                if in_y < params.pad_top || in_y >= params.in_h + params.pad_top {
+                    continue;
+                }
+
+                let in_row_y = in_y - params.pad_top;
+                let in_row =
+                    &self.image_chan[in_row_y * params.in_row_stride..][..params.in_row_len];
+
+                for (k_x, (in_range, out_range)) in params.col_range_for_kernel_x.iter().enumerate()
+                {
+                    let dest = &mut out_row[out_range.clone()];
+                    let src = &in_row[in_range.clone()];
+
+                    // With a horizontal stride of one, input and output ranges
+                    // have the same length.
+                    assert_eq!(src.len(), dest.len());
+                    let n = dest.len();
+                    let scale = ops.splat(kernel_view[[k_y, k_x]]);
+
+                    let mut x = 0;
+                    while x + n_lanes <= n {
+                        // Safety: `x + n_lanes <= n`, the length of `src` and `dest`.
+                        unsafe {
+                            let s = ops.load_ptr(src.as_ptr().add(x));
+                            let d = ops.load_ptr(dest.as_ptr().add(x));
+                            ops.store_ptr(ops.add(d, ops.mul(s, scale)), dest.as_mut_ptr().add(x));
+                        }
+                        x += n_lanes;
+                    }
+                    if x < n {
+                        let mask = ops.first_n_mask(n - x);
+                        // Safety: The mask selects the `n - x` elements left in
+                        // `src` and `dest`.
+                        unsafe {
+                            let s = ops.load_ptr_mask(src.as_ptr().add(x), mask);
+                            let d = ops.load_ptr_mask(dest.as_ptr().add(x), mask);
+                            ops.store_ptr_mask(
+                                ops.add(d, ops.mul(s, scale)),
+                                dest.as_mut_ptr().add(x),
+                                mask,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -264,22 +500,20 @@ impl<X: Copy + Default + Sync, W: Copy + Default + Sync, Y: Copy + Default>
 
             let kernel_zero = kernel_zero.map(|kz| kz[c]).unwrap_or_default();
 
-            for out_y in 0..out_h {
-                // Here and in the `compute_row` implementation we use manual
-                // slicing of the input data rather than tensor `slice` methods
-                // for efficiency.
-                let out_row = &mut out_chan_data[out_y * out_row_stride..][..out_row_len];
-                self.kernel.compute_row(
-                    &conv_params,
-                    out_row,
-                    out_y,
-                    init_value,
-                    in_chan_data,
-                    kernel_view,
-                    input_zero,
-                    kernel_zero,
-                );
-            }
+            // Here and in the kernel implementations we use manual slicing of
+            // the input data rather than tensor `slice` methods for efficiency.
+            self.kernel.compute_channel(
+                &conv_params,
+                out_chan_data,
+                out_row_stride,
+                out_row_len,
+                out_h,
+                init_value,
+                in_chan_data,
+                kernel_view,
+                input_zero,
+                kernel_zero,
+            );
         }
     }
 
@@ -373,7 +607,7 @@ impl<X: Copy + Default + Sync, W: Copy + Default + Sync, Y: Copy + Default>
 impl Default for DepthwiseConvExecutor<f32, f32, f32> {
     fn default() -> Self {
         DepthwiseConvExecutor {
-            kernel: Box::new(GenericDepthwiseConvKernel {}),
+            kernel: Box::new(SimdDepthwiseConvKernel {}),
         }
     }
 }
@@ -386,4 +620,93 @@ impl Default for DepthwiseConvExecutor<i8, u8, i32> {
     }
 }
 
-// nb. Tests for depthwise conv are implemented in the main `conv.rs` module.
+// nb. Tests for depthwise conv are implemented in the main `conv.rs` module,
+// except for the comparison of kernels below.
+
+#[cfg(test)]
+mod tests {
+    use rten_tensor::NdTensor;
+    use rten_tensor::prelude::*;
+    use rten_tensor::rng::XorShiftRng;
+
+    use super::{DepthwiseConvExecutor, GenericDepthwiseConvKernel, SimdDepthwiseConvKernel};
+    use crate::buffer_pool::BufferPool;
+
+    /// The SIMD kernel must produce exactly the same bits as the generic one.
+    #[test]
+    fn test_simd_depthwise_matches_generic() {
+        let generic = DepthwiseConvExecutor::<f32, f32, f32> {
+            kernel: Box::new(GenericDepthwiseConvKernel {}),
+        };
+        let simd = DepthwiseConvExecutor::<f32, f32, f32> {
+            kernel: Box::new(SimdDepthwiseConvKernel {}),
+        };
+        let pool = BufferPool::new();
+        let mut rng = XorShiftRng::new(1234);
+        let chans = 3;
+        let mut n_cases = 0;
+
+        let widths: Vec<usize> = (1..=40).chain([64, 256, 271]).collect();
+        for [k_h, k_w] in [[1, 31], [1, 16], [1, 15], [1, 8], [3, 3], [7, 7]] {
+            let in_h = if k_h == 1 { 1 } else { 9 };
+            for &in_w in &widths {
+                for pad in [false, true] {
+                    for dilation in [1, 2] {
+                        for strides in [[1, 1], [2, 1], [1, 2]] {
+                            for batch in [1, 2] {
+                                for with_bias in [false, true] {
+                                    let [pad_h, pad_w] =
+                                        if pad { [k_h / 2, k_w / 2] } else { [0, 0] };
+                                    let span_h = dilation * (k_h - 1) + 1;
+                                    let span_w = dilation * (k_w - 1) + 1;
+                                    if in_h + 2 * pad_h < span_h || in_w + 2 * pad_w < span_w {
+                                        continue;
+                                    }
+                                    let out_h = (in_h + 2 * pad_h - span_h) / strides[0] + 1;
+                                    let out_w = (in_w + 2 * pad_w - span_w) / strides[1] + 1;
+
+                                    let input = NdTensor::<f32, 4>::rand(
+                                        [batch, chans, in_h, in_w],
+                                        &mut rng,
+                                    );
+                                    let kernel =
+                                        NdTensor::<f32, 4>::rand([chans, 1, k_h, k_w], &mut rng);
+                                    let bias_values = NdTensor::<f32, 1>::rand([chans], &mut rng);
+                                    let bias = with_bias.then_some(bias_values.view());
+
+                                    let run = |exec: &DepthwiseConvExecutor<f32, f32, f32>| {
+                                        exec.depthwise_conv_2d(
+                                            &pool,
+                                            &input.view(),
+                                            &kernel.view(),
+                                            bias,
+                                            [pad_h, pad_w, pad_h, pad_w],
+                                            strides,
+                                            [dilation, dilation],
+                                            [out_h, out_w],
+                                            None,
+                                            None,
+                                        )
+                                    };
+                                    let expected = run(&generic);
+                                    let actual = run(&simd);
+                                    assert_eq!(actual.shape(), expected.shape());
+                                    assert!(
+                                        actual
+                                            .iter()
+                                            .zip(expected.iter())
+                                            .all(|(a, e)| a.to_bits() == e.to_bits()),
+                                        "kernel {k_h}x{k_w} width {in_w} pad {pad} dilation {dilation} \
+                                         strides {strides:?} batch {batch} bias {with_bias}"
+                                    );
+                                    n_cases += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(n_cases > 1000, "only {n_cases} cases");
+    }
+}
