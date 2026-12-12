@@ -87,8 +87,16 @@ pub mod macos {
 ///
 /// This is unfortunately not as simple as using `is_x86_feature_detected`
 /// because that can return incorrect results on macOS.
+///
+/// Returns false if the `RTEN_DISABLE_AVX512` environment variable is set to a
+/// value other than "" or "0". RTen then runs its AVX2 code, as on a CPU
+/// without AVX-512.
 #[cfg(target_arch = "x86_64")]
 pub fn is_avx512_supported() -> bool {
+    if avx512_disabled_by_env() {
+        return false;
+    }
+
     #[allow(clippy::needless_bool)]
     if is_x86_feature_detected!("avx512f")
         && is_x86_feature_detected!("avx512vl")
@@ -108,15 +116,48 @@ pub fn is_avx512_supported() -> bool {
     }
 }
 
+/// Return true if the `RTEN_DISABLE_AVX512` environment variable turns
+/// AVX-512 off. The variable is read once per process.
+///
+/// This lets one binary run its AVX-512 and its AVX2 code on the same CPU (to
+/// compare their speed or their results), and turns AVX-512 off where it is
+/// slower.
+#[cfg(target_arch = "x86_64")]
+fn avx512_disabled_by_env() -> bool {
+    use std::sync::OnceLock;
+
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| disables_avx512(std::env::var_os("RTEN_DISABLE_AVX512").as_deref()))
+}
+
+/// Return true if a value of `RTEN_DISABLE_AVX512` turns AVX-512 off: any
+/// value other than an empty one or "0".
+#[cfg(target_arch = "x86_64")]
+fn disables_avx512(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "x86_64")]
-    use super::is_avx512_supported;
+    use super::{disables_avx512, is_avx512_supported};
 
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_is_avx512_supported() {
         // Just test that the function runs.
         is_avx512_supported();
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_disables_avx512() {
+        use std::ffi::OsStr;
+
+        assert!(!disables_avx512(None));
+        assert!(!disables_avx512(Some(OsStr::new(""))));
+        assert!(!disables_avx512(Some(OsStr::new("0"))));
+        assert!(disables_avx512(Some(OsStr::new("1"))));
+        assert!(disables_avx512(Some(OsStr::new("true"))));
     }
 }

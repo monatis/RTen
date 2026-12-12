@@ -2172,3 +2172,21 @@ fn bench_prepack_a() {
         },
     );
 }
+
+/// Print whether RTen uses AVX-512 on this machine and which kernels the
+/// default f32 and u8 x i8 executors pick. Run with `--ignored --nocapture`,
+/// with and without `RTEN_DISABLE_AVX512=1`.
+#[cfg(target_arch = "x86_64")]
+#[test]
+#[ignore]
+fn probe_isa_and_kernels() {
+    println!("is_avx512_supported: {}", rten_simd::is_avx512_supported());
+    println!(
+        "f32 kernel: {}",
+        GemmExecutor::<f32>::default().kernel_name()
+    );
+    println!(
+        "u8i8i32 kernel: {}",
+        GemmExecutor::<u8, i8, i32>::default().kernel_name()
+    );
+}
